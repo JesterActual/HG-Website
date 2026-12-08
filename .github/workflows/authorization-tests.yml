@@ -5,6 +5,9 @@ on:
     paths:
       - "functions/_lib/authorization.mjs"
       - "tests/authorization.test.mjs"
+      - "tests/authorization-snapshot.test.mjs"
+      - "functions/api/member.js"
+      - "docs/sql/step-50d31-my-authorization-snapshot-dev-review.sql"
       - ".github/workflows/authorization-tests.yml"
   push:
     branches: [dev]
@@ -26,4 +29,4 @@ jobs:
         with:
           node-version: "24"
       - name: Run authorization tests
-        run: node --test tests/authorization.test.mjs
+        run: node --test tests/*.test.mjs
