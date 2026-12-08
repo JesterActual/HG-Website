@@ -24,7 +24,7 @@ A future audited API needs to:
 node --test tests/authorization.test.mjs
 ```
 
-Node 20+ is suitable; this suite uses only the Node built-in test runner, with no npm packages.
+CI uses Node.js 24 and GitHub Actions checkout/setup-node v7; the suite uses only the Node built-in test runner, with no npm packages.
 
 ## Deployment & migration gates
 - The policy module is not imported by any Cloudflare request handler yet; cannot grant any additional live access.
@@ -40,4 +40,4 @@ Node 20+ is suitable; this suite uses only the Node built-in test runner, with n
 - No live API should use this module alone as the write security boundary: policy reads must be inside a transaction with locked trusted state to prevent time-of-check/time-of-use races.
 
 ### Test limitations
-The repository has no existing Node project manifest or continuous test workflow. A successful Cloudflare Pages build will not prove the Node tests passed. Tests must be run locally or in an explicitly configured CI workflow before merge; high-risk API work needs further integration tests.
+The repository has no Node project manifest. A dedicated GitHub Actions authorization workflow now runs the unit tests for changes to the policy engine, tests or workflow. A successful Cloudflare Pages build alone does not prove these tests passed; inspect the GitHub Actions check for this PR. High-risk API work still needs integration tests.
