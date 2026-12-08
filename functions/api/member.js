@@ -1,3 +1,5 @@
+import { resolvePermissions } from "../_lib/authorization.mjs";
+
 // Hostile Ground Member Portal — development-only Cloudflare Pages Function.
 // No service-role credential is used. The verified user's JWT is forwarded to RLS.
 // Do not merge into main or remove the host/project checks without a security review.
@@ -248,6 +250,41 @@ export async function onRequest(ctx) {
       return response({ state: "mfa_verified" }, 200, headers);
     }
     if (!requireMember(auth)) return failure("Complete two-factor authentication.", 403, headers);
+    if (method === "GET" && action === "authorization") {
+      // A separate, reviewed migration must create this caller-only RPC first.
+      // Until HG_AUTHZ_READ_ENABLED is explicitly set, this feature is inert.
+      if (ctx.env.HG_AUTHZ_READ_ENABLED !== "true")
+        return failure("Authorization reporting is not enabled.", 503, headers);
+      const r = await remote(ctx.env, "/rest/v1/rpc/hg_my_authorization_snapshot",
+        "POST", {}, auth.token);
+      if (!r.ok || !r.data || typeof r.data !== "object")
+        return failure("Authorization information is unavailable.", 503, headers);
+      const snapshot = r.data;
+      if (!Array.isArray(snapshot.roles) || !Array.isArray(snapshot.catalog) ||
+          !Array.isArray(snapshot.roleDefaults) || !Array.isArray(snapshot.overrides) ||
+          snapshot.catalog.length === 0)
+        return failure("Authorization information is unavailable.", 503, headers);
+      // No roles or permissions are read from the browser. The RPC obtains the
+      // caller's UUID from auth.uid() and independently requires aal2.
+      const resolved = resolvePermissions({
+        roles: snapshot.roles,
+        catalog: snapshot.catalog,
+        roleDefaults: snapshot.roleDefaults,
+        overrides: snapshot.overrides
+      });
+      const catalog = snapshot.catalog.map(p => ({
+        key: p.permission_key,
+        category: p.category,
+        label: p.display_label,
+        description: p.help_text,
+        available: p.feature_available === true,
+        enabled: resolved.permissions.has(p.permission_key),
+        source: resolved.sources.get(p.permission_key) || "not_granted"
+      }));
+      // Self-scoped, read-only response; do not expose private grant-table data,
+      // other users' IDs or audit records.
+      return response({ role: resolved.role, permissions: catalog }, 200, headers);
+    }
     if (method === "POST" && action === "change_password") {
       // The member gate immediately above requires a verified email and AAL2.
       // An email recovery link on its own provides no MFA bypass.
