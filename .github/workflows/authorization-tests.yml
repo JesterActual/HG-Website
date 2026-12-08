@@ -1,0 +1,29 @@
+name: DEV authorization policy tests
+
+on:
+  pull_request:
+    paths:
+      - "functions/_lib/authorization.mjs"
+      - "tests/authorization.test.mjs"
+      - ".github/workflows/authorization-tests.yml"
+  push:
+    branches: [dev]
+    paths:
+      - "functions/_lib/authorization.mjs"
+      - "tests/authorization.test.mjs"
+      - ".github/workflows/authorization-tests.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  authorization-unit-tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Run authorization tests
+        run: node --test tests/authorization.test.mjs
