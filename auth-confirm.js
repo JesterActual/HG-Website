@@ -1,7 +1,9 @@
 "use strict";
 const status=document.getElementById("status"),button=document.getElementById("confirm");
 const q=new URLSearchParams(location.search), tokenHash=q.get("token_hash"), type=q.get("type");
-const valid=/^[0-9a-f]{64}$/i.test(tokenHash||"") && (type==="email"||type==="recovery");
+// Supabase Auth hashes email OTPs with SHA-224 (56 hex chars). PKCE flows may prefix pkce_.
+// Accept legacy 64-char tokens too; Supabase must still independently verify the token.
+const valid=/^(?:pkce_)?(?:[0-9a-f]{56}|[0-9a-f]{64})$/i.test(tokenHash||"") && (type==="email"||type==="recovery");
 // Remove one-time tokens from visible URL without sending them over the network.
 // No scripts, remote assets or third-party analytics are loaded on this page.
 history.replaceState(null,"","/auth/confirm.html");
