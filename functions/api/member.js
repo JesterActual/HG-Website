@@ -165,7 +165,7 @@ export async function onRequest(ctx) {
     }
     if (method === "POST" && action === "confirm") {
       const b = await readJson(req);
-      if (typeof b.tokenHash !== "string" || !/^[a-f0-9]{64}$/i.test(b.tokenHash) ||
+      if (typeof b.tokenHash !== "string" || !/^(?:pkce_)?(?:[a-f0-9]{56}|[a-f0-9]{64})$/i.test(b.tokenHash) ||
           (b.type !== "email" && b.type !== "recovery"))
         return failure("Invalid or expired confirmation link.", 400);
       // One-use hash exchange is POSTed; a GET or link preview cannot consume it.
