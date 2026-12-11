@@ -285,6 +285,50 @@ export async function onRequest(ctx) {
       // other users' IDs or audit records.
       return response({ role: resolved.role, permissions: catalog }, 200, headers);
     }
+    if (method === "POST" && action === "admin_change") {
+      // Off by default. Separately approved RPC deployment AND its database
+      // EXECUTE grant are required before this can ever change permissions.
+      if (ctx.env.HG_AUTHZ_ADMIN_WRITES_ENABLED !== "true")
+        return failure("Administrative permission changes are not enabled.", 503, headers);
+      const b = await readJson(req);
+      if (!validUuid(b.targetUserId) ||
+          !Number.isSafeInteger(b.expectedRevision) || b.expectedRevision < 0 ||
+          (b.kind !== "permission" && b.kind !== "role") ||
+          typeof b.reason !== "string" || b.reason.length > 300)
+        return failure("Invalid administration request.", 400, headers);
+      const keyPattern = /^[a-z][a-z0-9_.]{2,95}$/;
+      if (b.kind === "permission") {
+        if (typeof b.permissionKey !== "string" ||
+            !keyPattern.test(b.permissionKey) ||
+            !["allow", "deny", "inherit"].includes(b.effect) ||
+            b.nextRole !== undefined)
+          return failure("Invalid permission change.", 400, headers);
+      } else if (!["member", "instructor", "academy_admin"].includes(b.nextRole) ||
+                 b.permissionKey !== undefined || b.effect !== undefined)
+        return failure("Invalid role change.", 400, headers);
+      // Server always supplies the signed-in user's AAL2-verified bearer token.
+      // Never accept actor user ID, actor roles or permission grants from input.
+      const payload = {
+        p_target: b.targetUserId,
+        p_change_kind: b.kind,
+        p_permission_key: b.kind === "permission" ? b.permissionKey : null,
+        p_effect: b.kind === "permission" ? b.effect : null,
+        p_next_role: b.kind === "role" ? b.nextRole : null,
+        p_expected_revision: b.expectedRevision,
+        p_reason: b.reason
+      };
+      const r = await remote(ctx.env,
+        "/rest/v1/rpc/hg_admin_change_authorization", "POST", payload, auth.token);
+      if (!r.ok || !r.data || typeof r.data !== "object")
+        return failure("Administrative permission update unavailable.", 503, headers);
+      if (r.data.ok !== true)
+        return response({ ok: false, code: r.data.code || "denied" },
+          r.data.code === "revision_conflict" ? 409 : 403, headers);
+      if (!Number.isSafeInteger(r.data.revision) || r.data.revision < 0)
+        return failure("Invalid authorization update result.", 503, headers);
+      return response({ ok: true, changed: r.data.changed === true,
+        revision: r.data.revision }, 200, headers);
+    }
     if (method === "POST" && action === "change_password") {
       // The member gate immediately above requires a verified email and AAL2.
       // An email recovery link on its own provides no MFA bypass.
