@@ -178,6 +178,8 @@ begin
       or p_next_role is null
       or p_effect is not null or p_permission_key is not null then
       v_deny := 'invalid_role_change';
+    elsif p_next_role = v_target_role then
+      v_deny := 'role_unchanged';
     elsif v_actor_rank=2 and p_next_role='academy_admin' then
       v_deny := 'academy_admin_cannot_promote_peers';
     elsif v_actor_rank=2 then
