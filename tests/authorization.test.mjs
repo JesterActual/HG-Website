@@ -59,6 +59,14 @@ test("unassignable management permissions cannot be granted individually",()=>{
   assert.throws(()=>resolution(user("member",[],[{permission_key:"academy.permissions.manage_lower",effect:"allow"}])));
   assert.equal(permission(site,member,"academy.permissions.manage_lower","allow").allowed,false);
 });
+test("role-only permission can be denied or restored but never individually allowed",()=>{
+  assert.equal(permission(site,academy,"academy.permissions.manage_lower","deny").allowed,true);
+  assert.equal(permission(site,academy,"academy.permissions.manage_lower","inherit").allowed,true);
+  assert.equal(permission(site,academy,"academy.permissions.manage_lower","allow").allowed,false);
+  assert.equal(permission(academy,member,"academy.permissions.manage_lower","deny").allowed,true);
+  assert.equal(permission(academy,member,"academy.permissions.manage_lower","inherit").allowed,true);
+  assert.equal(permission(academy,member,"academy.permissions.manage_lower","allow").allowed,false);
+});
 test("no authorization without verified email and AAL2",()=>{
   assert.equal(permission(user("site",["site_admin"],[],"aal1"),member,"academy.courses.manage").allowed,false);
   const noEmail=user("site",["site_admin"]);noEmail.session.emailVerified=false;
