@@ -94,7 +94,11 @@ export function authorizePermissionChange({actor, target, permissionKey, effect,
     return denied("administrator_role_required");
   if (t.role === "site_admin") return denied("site_admin_permissions_are_immutable");
   if (actor.id === target.id) return denied("cannot_edit_own_permission_grants");
-  if (permission.assignable !== true) return denied("permission_is_role_only");
+  // Role-only keys may be individually DENIED or restored to inheritance,
+  // but must never be individually ALLOWED. A Site Admin may need to revoke
+  // an Academy Admin's management capability without changing their role.
+  if (permission.assignable !== true && effect === "allow")
+    return denied("permission_is_role_only");
   if (a.role === "site_admin") return allowed;
   if (ROLE_RANK[t.role] >= ROLE_RANK[a.role])
     return denied("cannot_manage_equal_or_higher_role");
