@@ -71,8 +71,23 @@ class Tests(unittest.TestCase):
     def test_before_transaction_baseline_failure_closes(self):
         conn=FakeConnection()
         conn.execute=lambda sql, **kwargs: (_ for _ in ()).throw(RuntimeError('simulated baseline error'))
-        with self.assertRaisesRegex(mod.SafetyError,'Test failure'):
+        with self.assertRaisesRegex(mod.SafetyError,'Preflight failed before BEGIN'):
             mod.run_session(conn,'TEST BODY')
+        self.assertTrue(conn.closed)
+    def test_unapproved_dsn_parameter_rejected(self):
+        connection={'host':mod.DIRECT_HOST,'port':'5432','dbname':'postgres',
+                    'user':'postgres','sslmode':'verify-full','target_session_attrs':'read-write'}
+        with self.assertRaisesRegex(mod.SafetyError,'Disallowed connection setting'):
+            mod.validate_dsn('dummy',lambda x: connection)
+    def test_failed_begin_attempts_rollback_and_close(self):
+        conn=FakeConnection()
+        original=conn.execute
+        def fail_begin(sql, **kwargs):
+            if sql == 'BEGIN': raise RuntimeError('lost reply after BEGIN')
+            return original(sql,**kwargs)
+        conn.execute=fail_begin
+        with self.assertRaises(mod.SafetyError): mod.run_session(conn,'TEST BODY')
+        self.assertIn('ROLLBACK',conn.calls)
         self.assertTrue(conn.closed)
     def test_unreviewed_artifact_blocked(self):
         with TemporaryDirectory() as d:
