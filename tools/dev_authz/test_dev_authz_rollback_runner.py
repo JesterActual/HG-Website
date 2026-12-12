@@ -61,6 +61,19 @@ class Tests(unittest.TestCase):
         conn=FakeConnection(altered_baseline=True)
         with self.assertRaisesRegex(mod.SafetyError,'Baseline data differs'): mod.run_session(conn,'TEST BODY')
         self.assertTrue(conn.closed)
+    def test_non_autocommit_connection_closes_before_rejection(self):
+        conn=FakeConnection()
+        conn.autocommit=False
+        with self.assertRaisesRegex(mod.SafetyError,'autocommit'):
+            mod.run_session(conn,'TEST BODY')
+        self.assertTrue(conn.closed)
+        self.assertEqual(conn.calls,[])
+    def test_before_transaction_baseline_failure_closes(self):
+        conn=FakeConnection()
+        conn.execute=lambda sql, **kwargs: (_ for _ in ()).throw(RuntimeError('simulated baseline error'))
+        with self.assertRaisesRegex(mod.SafetyError,'Test failure'):
+            mod.run_session(conn,'TEST BODY')
+        self.assertTrue(conn.closed)
     def test_unreviewed_artifact_blocked(self):
         with TemporaryDirectory() as d:
             path=Path(d)/mod.SQL_FILENAME
