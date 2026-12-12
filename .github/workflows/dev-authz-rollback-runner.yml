@@ -1,0 +1,29 @@
+name: DEV rollback runner offline tests
+
+on:
+  pull_request:
+    paths:
+      - "tools/dev_authz/**"
+      - ".github/workflows/dev-authz-rollback-runner.yml"
+  push:
+    branches: [dev]
+    paths:
+      - "tools/dev_authz/**"
+      - ".github/workflows/dev-authz-rollback-runner.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  offline-rollback-safety:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - name: Validate Python syntax
+        run: python3 -m py_compile tools/dev_authz/dev_authz_rollback_runner.py tools/dev_authz/test_dev_authz_rollback_runner.py
+      - name: Run offline simulated connection tests (no database access)
+        working-directory: tools/dev_authz
+        env:
+          HG_DEV_ROLLBACK_DSN: ""
+        run: python3 -m unittest -v test_dev_authz_rollback_runner.py
