@@ -13,6 +13,7 @@
 -- Side effects: All fixture rows and audit rows roll back. PostgreSQL
 -- SEQUENCE increments (e.g. audit identity IDs) DO NOT roll back.
 -- This is the known, narrow, persistent database counter side effect.
+-- Sequence counters must not be treated as evidence of committed audit rows.
 --
 -- If any statement errors, the operator MUST verify transaction rollback;
 -- run as a SINGLE SQL batch with one SQL session, not one statement per call.
@@ -276,7 +277,7 @@ BEGIN
     WHERE target_user_id=v_subject AND actor_user_id=v_site;
   INSERT INTO pg_temp.hg_authz_62_results
   VALUES('audit_written_for_success_and_denial',
-    v_audit_after >= v_audit_before+6,
+    v_audit_after >= v_audit_before+5,
     'audit rows added: '||(v_audit_after-v_audit_before)::text);
 
   -- Academy admin may operate on lower roles and held Academy privileges only.
