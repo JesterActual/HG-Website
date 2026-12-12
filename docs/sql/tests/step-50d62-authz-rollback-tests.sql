@@ -15,9 +15,13 @@
 -- This is the known, narrow, persistent database counter side effect.
 -- Sequence counters must not be treated as evidence of committed audit rows.
 --
--- If any statement errors, the operator MUST verify transaction rollback;
--- run as a SINGLE SQL batch with one SQL session, not one statement per call.
--- Never replace the final ROLLBACK with COMMIT.
+-- CRITICAL EXECUTION BLOCKER: PostgreSQL abandons the remainder of a
+-- multi-statement query after its first uncaught ERROR, so this file's final
+-- ROLLBACK MAY NEVER RUN. DO NOT paste this file into a SQL editor or submit
+-- directly to execute_sql. Before any separate authorization to execute it,
+-- use a client-owned, dedicated DEV session with try/finally: issue ROLLBACK
+-- as a NEW command even if this script fails. Verify transaction closure.
+-- Keep every statement in the same session and never issue COMMIT.
 
 BEGIN;
 SET LOCAL statement_timeout = '35s';
@@ -277,8 +281,24 @@ BEGIN
     WHERE target_user_id=v_subject AND actor_user_id=v_site;
   INSERT INTO pg_temp.hg_authz_62_results
   VALUES('audit_written_for_success_and_denial',
-    v_audit_after >= v_audit_before+5,
+    v_audit_after = v_audit_before+5,
     'audit rows added: '||(v_audit_after-v_audit_before)::text);
+
+  INSERT INTO pg_temp.hg_authz_62_results
+  SELECT 'audit_outcomes_exact',
+    (SELECT count(*) FROM app_private.permission_audit_events
+       WHERE target_user_id=v_subject AND actor_user_id=v_site
+         AND outcome='allowed') = 4
+    AND (SELECT count(*) FROM app_private.permission_audit_events
+       WHERE target_user_id=v_subject AND actor_user_id=v_site
+         AND outcome='denied') >= 3,
+    '4 additional allowed rows and at least 3 denied rows in this fixture';
+
+  INSERT INTO pg_temp.hg_authz_62_results
+  SELECT 'revision_after_grant_deny_inherit',
+    (SELECT revision FROM app_private.member_permission_revisions
+       WHERE user_id=v_subject) = 3,
+    'expected final revision 3';
 
   -- Academy admin may operate on lower roles and held Academy privileges only.
   PERFORM pg_temp.hg_authz_62_claims('academy');
@@ -339,8 +359,8 @@ BEGIN
   IF n > 0 THEN
     RAISE EXCEPTION 'DEV authorization rollback tests FAILED: % cases',n;
   END IF;
-  IF (SELECT count(*) FROM pg_temp.hg_authz_62_results) < 25 THEN
-    RAISE EXCEPTION 'Unexpectedly few test cases ran';
+  IF (SELECT count(*) FROM pg_temp.hg_authz_62_results) <> 29 THEN
+    RAISE EXCEPTION 'Expected exactly 29 test cases';
   END IF;
 END;
 $assert$;
