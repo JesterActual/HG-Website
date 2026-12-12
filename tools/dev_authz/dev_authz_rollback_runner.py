@@ -138,6 +138,12 @@ def run_session(conn, sql_body: str) -> int:
             conn.close()
         except BaseException as exc:
             cleanup_problem = cleanup_problem or exc
+    if not attempted_begin:
+        # A failed initial read never opened our explicit transaction.
+        # Closing the connection is sufficient; do not claim rollback.
+        if cleanup_problem is not None:
+            raise SafetyError("Preflight failed and connection cleanup was unverified") from cleanup_problem
+        raise SafetyError("Preflight failed before BEGIN; connection closed") from main_problem
     if not rollback_done or cleanup_problem is not None:
         raise SafetyError("Rollback cleanup unverified; inspect DEV independently") from cleanup_problem
     if baseline_problem is not None or before != after:
