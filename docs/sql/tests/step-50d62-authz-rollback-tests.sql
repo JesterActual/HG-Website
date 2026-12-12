@@ -103,6 +103,10 @@ DECLARE x record;
 BEGIN
   SELECT user_id,session_id INTO STRICT x
     FROM pg_temp.hg_authz_62_fixtures WHERE label=p_label;
+  -- Clear alternate claim GUCs: auth.uid()/auth.jwt() prioritize them
+  -- over request.jwt.claims when a pooled SQL session has stale settings.
+  PERFORM pg_catalog.set_config('request.jwt.claim.sub','',true);
+  PERFORM pg_catalog.set_config('request.jwt.claim','',true);
   PERFORM pg_catalog.set_config('request.jwt.claims',
     pg_catalog.jsonb_build_object(
       'sub',x.user_id::text,
@@ -324,8 +328,24 @@ BEGIN
 END;
 $tests$;
 
--- Results are ONLY visible during this transaction. Any false row blocks
--- recommendation to grant EXECUTE; actual function behavior must be corrected.
+-- Mandatory fail-closed assertion while still inside the transaction.
+-- If an assertion fails, the batch aborts and PostgreSQL rolls back the
+-- transaction. Operators MUST confirm the connection is no longer aborted.
+DO $assert$
+DECLARE n bigint;
+BEGIN
+  SELECT count(*) INTO n FROM pg_temp.hg_authz_62_results WHERE NOT passed;
+  IF n > 0 THEN
+    RAISE EXCEPTION 'DEV authorization rollback tests FAILED: % cases',n;
+  END IF;
+  IF (SELECT count(*) FROM pg_temp.hg_authz_62_results) < 25 THEN
+    RAISE EXCEPTION 'Unexpectedly few test cases ran';
+  END IF;
+END;
+$assert$;
+
+-- Results are ONLY visible during this transaction; the final ROLLBACK
+-- must happen before interpreting the test outcome as complete.
 SELECT case_name,passed,observed
 FROM pg_temp.hg_authz_62_results
 ORDER BY case_name;
