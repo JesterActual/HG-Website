@@ -32,8 +32,15 @@ BEGIN
        'public.hg_admin_change_authorization(uuid,text,text,text,text,bigint,text)','EXECUTE')
     OR has_function_privilege('authenticated',
        'public.hg_admin_change_authorization(uuid,text,text,text,text,bigint,text)','EXECUTE')
-    OR has_function_privilege('PUBLIC',
-       'public.hg_admin_change_authorization(uuid,text,text,text,text,bigint,text)','EXECUTE')
+    OR EXISTS (
+      SELECT 1 FROM pg_catalog.pg_proc p
+      CROSS JOIN LATERAL pg_catalog.aclexplode(
+        COALESCE(p.proacl,pg_catalog.acldefault('f',p.proowner))
+      ) a
+      WHERE p.oid = 'public.hg_admin_change_authorization(uuid,text,text,text,text,bigint,text)'::regprocedure
+        AND a.grantee = 0
+        AND a.privilege_type = 'EXECUTE'
+    )
   THEN RAISE EXCEPTION 'FAIL CLOSED: an unprivileged role can execute the RPC'; END IF;
   IF (SELECT count(*) FROM app_private.permission_catalog) <> 17 THEN
     RAISE EXCEPTION 'Unexpected DEV catalog size; review fixtures';
