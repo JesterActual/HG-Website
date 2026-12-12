@@ -72,9 +72,13 @@ def validate_dsn(dsn: str, parser) -> dict:
                  "user": "postgres", "sslmode": "verify-full"}.items():
         if str(params.get(k, "")) != v:
             raise SafetyError(f"DEV database or TLS mismatch: {k}")
-    for key in ("hostaddr", "service", "servicefile", "options", "passfile"):
-        if key in params:
-            raise SafetyError(f"Disallowed connection override: {key}")
+    # The destination and TLS policy must not be adjustable via libpq
+    # connection-string extensions or inherited PG* environment variables.
+    permitted = {"host", "port", "dbname", "user", "password",
+                 "sslmode", "sslrootcert", "application_name"}
+    unexpected = sorted(set(params) - permitted)
+    if unexpected:
+        raise SafetyError("Disallowed connection setting: " + unexpected[0])
     return params
 
 
@@ -150,6 +154,14 @@ def execute_dev(sql_body: str) -> int:
     except ImportError as exc:
         raise SafetyError("psycopg driver unavailable") from exc
     dsn = os.environ.get("HG_DEV_ROLLBACK_DSN", "")
+    # PGHOSTADDR, PGSERVICE, PGOPTIONS and other libpq environment
+    # parameters can silently change the target or connection behavior.
+    # The only permitted PG* variables are credential/CA input.
+    unsafe_env = sorted(k for k in os.environ
+                        if k.startswith("PG") and k not in
+                        {"PGPASSWORD", "PGSSLROOTCERT"})
+    if unsafe_env:
+        raise SafetyError("Inherited libpq environment setting is not allowed")
     validate_dsn(dsn, conninfo_to_dict)
     # No context manager: it might COMMIT on normal exit.
     conn = psycopg.connect(dsn, autocommit=True, connect_timeout=5)
