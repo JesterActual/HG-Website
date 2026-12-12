@@ -86,7 +86,11 @@ def run_session(conn, sql_body: str) -> int:
     normally rolls back its open transaction server-side.
     """
     if getattr(conn, "autocommit", None) is not True:
-        raise SafetyError("Dedicated autocommit connection required")
+        # Even a rejected connection must not remain open.
+        try:
+            conn.close()
+        finally:
+            raise SafetyError("Dedicated autocommit connection required")
     attempted_begin = False
     rollback_done = False
     cleanup_problem = None
@@ -149,8 +153,12 @@ def execute_dev(sql_body: str) -> int:
     validate_dsn(dsn, conninfo_to_dict)
     # No context manager: it might COMMIT on normal exit.
     conn = psycopg.connect(dsn, autocommit=True, connect_timeout=5)
-    if (conn.info.host != DIRECT_HOST or conn.info.dbname != "postgres"
-            or conn.info.user != "postgres" or conn.info.port != 5432):
+    try:
+        resolved = (conn.info.host, conn.info.dbname, conn.info.user, conn.info.port)
+    except BaseException:
+        conn.close()
+        raise
+    if resolved != (DIRECT_HOST, "postgres", "postgres", 5432):
         conn.close()
         raise SafetyError("Resolved connection is not the intended DEV database")
     return run_session(conn, sql_body)
