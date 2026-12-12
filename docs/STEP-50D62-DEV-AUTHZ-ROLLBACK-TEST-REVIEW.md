@@ -11,7 +11,14 @@
 ## Proposed one-session transaction script
 `docs/sql/tests/step-50d62-authz-rollback-tests.sql` is **not** a migration and must **never** be sent to `apply_migration`. It begins `BEGIN`, uses transaction-local `request.jwt.claims`, fixture users with `example.invalid` addresses, synthetic active sessions and verified TOTP factors, then ends in **`ROLLBACK`**. It uses the privileged SQL connection to test the installed procedure without granting the browser/normal users access.
 
-**Before any test execution**, independently approve a DEV-only SQL run in a single connection where the final `ROLLBACK` will be executed even if an assertion fails. Capture a read-only pre-run count of authorization roles, overrides, revisions, and audit events; verify the counts afterward. Avoid running the harness as a sequence of separate SQL calls, or against production.
+**Blocking execution requirement:** An uncaught PostgreSQL error can stop the multi-statement request before the script's final `ROLLBACK` runs. Therefore **do not run this script directly in the Supabase SQL editor, as an `execute_sql` batch, or as a migration**. A future separately approved test runner must own a dedicated DEV database connection and guarantee a fresh `ROLLBACK` command in a `finally`/cleanup path even when SQL raises an error, times out, or is interrupted. Verify transaction closure and connection status. This requirement is **not yet implemented or runtime-tested**.
+
+**Before any test execution**, independently approve a DEV-only test harness with the above rollback guarantee. Capture a read-only pre-run count of authorization roles, overrides, revisions, and audit events; verify the counts afterward. Do not run against production.
+
+### Review corrections
+- The SQL script now expects **exactly 29 assertion results**, instead of passing if an arbitrary minimum is reached.
+- Audit checks compare the exact number of events for the relevant target/actor fixture, and explicitly verify allowed/denied outcomes; an expected revision value is also asserted.
+- Static inspection of quoting and balanced delimiters has been performed. **A database parser/PLpgSQL compiler has not been run**; test syntax remains unverified by PostgreSQL execution.
 
 ### Covered cases
 - AAL1 denied; expired session denied; unverified email denied; unverified TOTP denied.
@@ -37,7 +44,7 @@
 7. The installed SQL function must undergo additional code review before activation; no tests in this PR authorize activation of that function.
 
 ### Review acceptance criteria
-- Test SQL parses and runs as one batch in a controlled DEV session; no assertion failures and explicit final `ROLLBACK` confirmed.
+- A dedicated DEV runner guarantees rollback even on error; SQL syntax then parses and runs in that controlled transaction with no assertion failures and explicit final `ROLLBACK` confirmed.
 - Inspect synthetic test output and check original private-table counts remain unchanged.
 - After tests, recheck effective EXECUTE rights for `anon`, `authenticated`, and `PUBLIC` (all false).
 - No new schema migrations, Cloudflare changes, production deployments, or persistent user/role/override/audit rows.
