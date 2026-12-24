@@ -1,23 +1,30 @@
-# Step 50d.72 — disposable PostgreSQL driver probe
+# Step 50d.74 — disposable PostgreSQL driver probe
 
-Review only. No automatic CI execution is configured. Do not run until separately approved.
+Review only. No automatic CI execution. Do not run until separately approved.
 
-Requires a trusted local Linux Docker daemon, Bash and Python 3. The manual command
-is `bash tools/dev_authz/run_local_postgres_probe.sh`. It builds a Python image
-with psycopg[binary]==3.2.9, starts a disposable PostgreSQL 16 instance and runs
-three synthetic scenarios using the existing runner's run_session function.
-Only the baseline query is patched to refer to a synthetic table. No authorization
-SQL file is mounted, loaded or executed. No Supabase credentials are supplied.
-Both runtime containers use --network none; communication uses a dedicated Unix
-socket volume. No host ports are published. Image acquisition and dependency
-installation require registry access before runtime. Cleanup is attempted on exit;
-if the daemon fails or the shell is forcibly killed, inspect and remove only the
-uniquely named hg-probe resources from that invocation.
+Requires a trusted local Linux Docker daemon, Bash, GNU timeout and Python 3.
+The manual command is `bash tools/dev_authz/run_local_postgres_probe.sh --approve-local-synthetic-probe`.
+Before execution, independently review and supply HG_PROBE_POSTGRES_IMAGE
+(postgres@sha256:...), HG_PROBE_PYTHON_IMAGE (python@sha256:...),
+HG_PROBE_PSYCOPG_SHA256 and HG_PROBE_BINARY_SHA256 (wheel SHA-256 hashes for
+Psycopg 3.2.9 and psycopg-binary 3.2.9 on the selected platform).
+No default digests or hashes are provided: actual values remain to be verified.
+The build requires hashes for all dependencies and fails if any are missing.
+Review platform-specific transitive dependencies before execution.
+Record image digests, platform, server and libpq versions in the run report.
 
-Expected: successful multi-result handling; rejected SQL error and failed summary;
-all connections closed; independent row-content checks confirm rollback.
-The probe does not validate real authorization SQL, JWTs, permissions, Supabase
-configuration, or nontransactional effects. PostgreSQL and Python image tags are
-major/minor pins, not immutable digests; record actual image digests and server/libpq
-versions during execution. The driver pin is proposed, not yet validated. No
-production or DEV changes are authorized. Keep PR #52 unmerged.
+Both runtime containers use --network none and a dedicated Unix socket volume;
+no ports are published. Only the baseline query is patched to refer to a synthetic
+table. No authorization SQL file is mounted, loaded or executed. No Supabase
+credentials are supplied. Registry access is needed for acquisition/build only.
+Individual Docker operations and the client run have time limits.
+Cleanup checks named containers, volumes and generated image tag for absence.
+Base images and build cache may remain. Daemon failure, asynchronous build
+completion or forced termination may require manual inspection; do not claim
+cleanup verified when the daemon cannot be queried.
+
+Five scenarios: successful multi-result handling, SQL error, failed summary,
+missing summary and duplicate summary. Independent row-content checks follow each.
+This is not a test of authorization SQL, JWTs, permissions, Supabase configuration
+or nontransactional effects. The driver and environment remain unvalidated at runtime.
+Keep PR #52 and PR #57 unmerged pending separate approval.
