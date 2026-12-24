@@ -108,3 +108,145 @@ class Tests(unittest.TestCase):
         with self.assertRaises(mod.SafetyError): mod.validate_dsn('dummy',lambda x: connection)
 
 if __name__=='__main__': unittest.main()
+
+
+# Step 50d.69: offline-only multi-result-set driver contract simulations.
+# These tests never import psycopg, open sockets, or execute database SQL.
+class ResultSet:
+    def __init__(self, columns=None, rows=(), error=None):
+        self.description = None if columns is None else [
+            type("Column", (), {"name": name}) for name in columns
+        ]
+        self.rows = list(rows)
+        self.error = error
+
+
+class MultiResultCursor:
+    def __init__(self, sets, fail_next_at=None):
+        self.sets = sets
+        self.index = 0
+        self.fail_next_at = fail_next_at
+
+    @property
+    def description(self):
+        return self.sets[self.index].description
+
+    def fetchall(self):
+        result = self.sets[self.index]
+        if result.error:
+            raise RuntimeError(result.error)
+        return result.rows
+
+    def nextset(self):
+        if self.fail_next_at == self.index:
+            raise RuntimeError("simulated nextset failure")
+        if self.index + 1 >= len(self.sets):
+            return False
+        self.index += 1
+        return True
+
+
+class MultiResultConnection(FakeConnection):
+    def __init__(self, sets, fail_next_at=None):
+        super().__init__()
+        self.sets = sets
+        self.fail_next_at = fail_next_at
+        self.body_kwargs = None
+
+    def execute(self, sql, **kwargs):
+        if sql == "TEST BODY":
+            self.calls.append(sql)
+            self.body_kwargs = kwargs
+            return MultiResultCursor(self.sets, self.fail_next_at)
+        return super().execute(sql, **kwargs)
+
+
+SUMMARY_COLUMNS = ("test_count", "passed", "failed")
+
+
+class OfflineDriverCompatibilityTests(unittest.TestCase):
+    def assert_closed_and_rolled_back(self, conn):
+        self.assertEqual(conn.calls.count("BEGIN"), 1)
+        self.assertEqual(conn.calls.count("ROLLBACK"), 1)
+        self.assertTrue(conn.closed)
+        self.assertEqual(conn.baselines, 2)
+        self.assertEqual(conn.body_kwargs, {"prepare": False})
+
+    def test_summary_after_non_row_and_other_row_sets(self):
+        conn = MultiResultConnection([
+            ResultSet(None),
+            ResultSet(("other",), [(1,)]),
+            ResultSet(SUMMARY_COLUMNS, [(29, 29, 0)]),
+            ResultSet(None),
+        ])
+        self.assertEqual(mod.run_session(conn, "TEST BODY"), 29)
+        self.assert_closed_and_rolled_back(conn)
+
+    def test_summary_first_then_non_row_sets(self):
+        conn = MultiResultConnection([
+            ResultSet(SUMMARY_COLUMNS, [(29, 29, 0)]),
+            ResultSet(None),
+        ])
+        self.assertEqual(mod.run_session(conn, "TEST BODY"), 29)
+        self.assert_closed_and_rolled_back(conn)
+
+    def test_missing_summary_rejected(self):
+        conn = MultiResultConnection([ResultSet(None), ResultSet(("value",), [(1,)])])
+        with self.assertRaises(mod.SafetyError):
+            mod.run_session(conn, "TEST BODY")
+        self.assert_closed_and_rolled_back(conn)
+
+    def test_duplicate_summary_rejected(self):
+        conn = MultiResultConnection([
+            ResultSet(SUMMARY_COLUMNS, [(29, 29, 0)]),
+            ResultSet(SUMMARY_COLUMNS, [(29, 29, 0)]),
+        ])
+        with self.assertRaises(mod.SafetyError):
+            mod.run_session(conn, "TEST BODY")
+        self.assert_closed_and_rolled_back(conn)
+
+    def test_summary_more_than_one_row_rejected(self):
+        conn = MultiResultConnection([
+            ResultSet(SUMMARY_COLUMNS, [(29, 29, 0), (29, 29, 0)])
+        ])
+        with self.assertRaises(mod.SafetyError):
+            mod.run_session(conn, "TEST BODY")
+        self.assert_closed_and_rolled_back(conn)
+
+    def test_summary_failed_counts_rejected(self):
+        conn = MultiResultConnection([
+            ResultSet(SUMMARY_COLUMNS, [(29, 28, 1)])
+        ])
+        with self.assertRaises(mod.SafetyError):
+            mod.run_session(conn, "TEST BODY")
+        self.assert_closed_and_rolled_back(conn)
+
+    def test_nextset_exception_still_rolls_back(self):
+        conn = MultiResultConnection([
+            ResultSet(None), ResultSet(SUMMARY_COLUMNS, [(29, 29, 0)])
+        ], fail_next_at=0)
+        with self.assertRaises(mod.SafetyError):
+            mod.run_session(conn, "TEST BODY")
+        self.assert_closed_and_rolled_back(conn)
+
+    def test_fetchall_exception_still_rolls_back(self):
+        conn = MultiResultConnection([
+            ResultSet(("some_column",), error="simulated fetchall failure")
+        ])
+        with self.assertRaises(mod.SafetyError):
+            mod.run_session(conn, "TEST BODY")
+        self.assert_closed_and_rolled_back(conn)
+
+    def test_wrong_summary_labels_rejected(self):
+        conn = MultiResultConnection([
+            ResultSet(("test_count", "passed", "errors"), [(29, 29, 0)])
+        ])
+        with self.assertRaises(mod.SafetyError):
+            mod.run_session(conn, "TEST BODY")
+        self.assert_closed_and_rolled_back(conn)
+
+    def test_empty_summary_rows_rejected(self):
+        conn = MultiResultConnection([ResultSet(SUMMARY_COLUMNS, [])])
+        with self.assertRaises(mod.SafetyError):
+            mod.run_session(conn, "TEST BODY")
+        self.assert_closed_and_rolled_back(conn)
