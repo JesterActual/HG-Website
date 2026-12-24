@@ -3,13 +3,9 @@
 set -euo pipefail
 [[ $# == 1 && "$1" == --approve-local-synthetic-probe ]] || { echo "Explicit local probe acknowledgement required" >&2; exit 2; }
 cd "$(dirname "$0")"
-# Reviewed values must be supplied separately; no fallback to tags.
-: "${HG_PROBE_POSTGRES_IMAGE:?Reviewed postgres digest required}"
-: "${HG_PROBE_PYTHON_IMAGE:?Reviewed python digest required}"
-: "${HG_PROBE_PSYCOPG_SHA256:?Reviewed psycopg wheel hash required}"
-: "${HG_PROBE_BINARY_SHA256:?Reviewed psycopg-binary wheel hash required}"
-[[ "$HG_PROBE_POSTGRES_IMAGE" =~ ^postgres@sha256:[a-f0-9]{64}$ && "$HG_PROBE_PYTHON_IMAGE" =~ ^python@sha256:[a-f0-9]{64}$ ]] || exit 2
-[[ "$HG_PROBE_PSYCOPG_SHA256" =~ ^[a-f0-9]{64}$ && "$HG_PROBE_BINARY_SHA256" =~ ^[a-f0-9]{64}$ ]] || exit 2
+# Step 50d.75: verified official linux/amd64 manifest; no environment override.
+readonly POSTGRES_IMAGE='postgres@sha256:da65aeb3d0418e47f1939a325595e6d33d2679bba09a8b52dbca501ce9f705f6'
+readonly PLATFORM='linux/amd64'
 command -v timeout >/dev/null
 if [[ "$(timeout 15 docker context show)" != default || -n "${DOCKER_HOST:-}" || -n "${DOCKER_CONTEXT:-}" ]]; then
   echo "Use the local default Docker context only" >&2; exit 1
@@ -46,22 +42,25 @@ trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 # Registry access is permitted only for image acquisition/build.
-timeout -k 10 300 docker pull "$HG_PROBE_POSTGRES_IMAGE"
-timeout -k 10 300 docker build --pull --build-arg BASE="$HG_PROBE_PYTHON_IMAGE" \
-  --build-arg PURE_HASH="$HG_PROBE_PSYCOPG_SHA256" --build-arg BINARY_HASH="$HG_PROBE_BINARY_SHA256" \
+timeout -k 10 300 docker pull --platform "$PLATFORM" "$POSTGRES_IMAGE"
+timeout -k 10 300 docker build --platform "$PLATFORM" --pull \
   -t "$image" - <<'DOCKERFILE'
-ARG BASE
-FROM ${BASE}
-ARG PURE_HASH
-ARG BINARY_HASH
-RUN printf 'psycopg==3.2.9 --hash=sha256:%s\npsycopg-binary==3.2.9 --hash=sha256:%s\n' "$PURE_HASH" "$BINARY_HASH" > /tmp/probe-requirements.txt && pip install --no-cache-dir --only-binary=:all: --require-hashes -r /tmp/probe-requirements.txt
+FROM python@sha256:139b4d7d7a59d354cc889099e972f4b3e1652b71ee03209024e74c76660d8ac7
+RUN printf '%s\n' \
+    'psycopg==3.2.9 --hash=sha256:01a8dadccdaac2123c916208c96e06631641c0566b22005493f09663c7a8d3b6' \
+    'psycopg-binary==3.2.9 --hash=sha256:76eddaf7fef1d0994e3d536ad48aa75034663d3a07f6f7e3e601105ae73aeff6' \
+    'typing-extensions==4.15.0 --hash=sha256:f0fa19c6845758ab08074a0cfa8b7aecb71c999ca73d62883bc25cc018c4e548' \
+    > /tmp/probe-requirements.txt && \
+    PIP_CONFIG_FILE=/dev/null python -m pip --isolated install --no-cache-dir \
+      --index-url https://pypi.org/simple --only-binary=:all: --require-hashes \
+      -r /tmp/probe-requirements.txt && python -m pip check
 DOCKERFILE
 timeout 30 docker volume create "$vol" >/dev/null
 timeout 30 docker volume create "$data" >/dev/null
-timeout 30 docker run -d --name "$db" --network none \
+timeout 30 docker run --platform "$PLATFORM" -d --name "$db" --network none \
   -e POSTGRES_USER=probe -e POSTGRES_DB=probe -e POSTGRES_HOST_AUTH_METHOD=trust \
   -v "$vol:/var/run/postgresql" -v "$data:/var/lib/postgresql/data" \
-  "$HG_PROBE_POSTGRES_IMAGE" -c listen_addresses='' >/dev/null
+  "$POSTGRES_IMAGE" -c listen_addresses='' >/dev/null
 ready=0
 for i in $(seq 1 60); do
   if timeout 5 docker exec "$db" sh -c 'test "$(cat /proc/1/comm)" = postgres && pg_isready -h /var/run/postgresql -U probe -d probe' >/dev/null 2>&1; then
@@ -70,7 +69,7 @@ for i in $(seq 1 60); do
   sleep 1
 done
 [[ "$ready" == 1 ]] || { echo "Disposable database not ready" >&2; exit 1; }
-timeout -k 10 120 docker run --rm --name "$probe" --network none --read-only --cap-drop ALL \
+timeout -k 10 120 docker run --platform "$PLATFORM" --rm --name "$probe" --network none --read-only --cap-drop ALL \
   --security-opt no-new-privileges --user 65534:65534 \
   -e PYTHONDONTWRITEBYTECODE=1 \
   -v "$vol:/probe-socket:ro" \
