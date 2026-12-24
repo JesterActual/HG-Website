@@ -22,6 +22,16 @@ INSERT INTO public.probe_rows VALUES (2);
 SELECT 29 AS test_count, 28 AS passed, 1 AS failed;
 """
 
+MISSING_SUMMARY = """
+INSERT INTO public.probe_rows VALUES (2);
+SELECT 1 AS unrelated;
+"""
+DUPLICATE_SUMMARY = """
+INSERT INTO public.probe_rows VALUES (2);
+SELECT 29 AS test_count, 29 AS passed, 0 AS failed;
+SELECT 29 AS test_count, 29 AS passed, 0 AS failed;
+"""
+
 def connect():
     if any(k.startswith("PG") or k == "HG_DEV_ROLLBACK_DSN" for k in os.environ):
         raise RuntimeError("Unexpected inherited database configuration")
@@ -57,7 +67,7 @@ def main():
         if runner.run_session(conn, SUCCESS) != 29 or not conn.closed:
             raise AssertionError("Successful probe did not close")
         verify_rows()
-        for body in (FAILURE, BAD_SUMMARY):
+        for body in (FAILURE, BAD_SUMMARY, MISSING_SUMMARY, DUPLICATE_SUMMARY):
             conn = connect()
             try:
                 runner.run_session(conn, body)
@@ -69,7 +79,7 @@ def main():
             if not conn.closed:
                 raise AssertionError("Connection left open")
             verify_rows()
-    print("PASS: three synthetic scenarios, independent row-content checks")
+    print("PASS: five synthetic scenarios, independent row-content checks")
 
 if __name__ == "__main__":
     main()
