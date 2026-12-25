@@ -34,6 +34,7 @@ probe="hg-probe-client-$suffix"
 vol="hg-probe-socket-$suffix"
 data="hg-probe-data-$suffix"
 image="hg-probe-python:$suffix"
+build_dir=""
 cleanup() {
   local rc=$? failed=0 remaining
   trap - EXIT
@@ -41,6 +42,10 @@ cleanup() {
   timeout 30 docker --context default rm -f "$probe" "$db" >/dev/null 2>&1 || true
   timeout 30 docker --context default volume rm "$vol" "$data" >/dev/null 2>&1 || true
   timeout 30 docker --context default image rm "$image" >/dev/null 2>&1 || true
+  if [[ -n "$build_dir" ]]; then
+    rm -rf -- "$build_dir" || failed=1
+    [[ ! -e "$build_dir" ]] || failed=1
+  fi
   remaining="$(timeout 15 docker --context default ps -a --format '{{.Names}}')" || failed=1
   if grep -Fxq -e "$db" -e "$probe" <<< "$remaining"; then failed=1; fi
   remaining="$(timeout 15 docker --context default volume ls --format '{{.Name}}')" || failed=1
@@ -59,18 +64,12 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 # Registry access is permitted only for image acquisition/build.
 timeout -k 10 300 docker --context default pull --platform "$PLATFORM" "$POSTGRES_IMAGE"
-timeout -k 10 300 docker --context default buildx build --builder default --load --platform "$PLATFORM" --pull \
-  -t "$image" - <<'DOCKERFILE'
-FROM python@sha256:139b4d7d7a59d354cc889099e972f4b3e1652b71ee03209024e74c76660d8ac7
-RUN printf '%s\n' \
-    'psycopg==3.2.9 --hash=sha256:01a8dadccdaac2123c916208c96e06631641c0566b22005493f09663c7a8d3b6' \
-    'psycopg-binary==3.2.9 --hash=sha256:76eddaf7fef1d0994e3d536ad48aa75034663d3a07f6f7e3e601105ae73aeff6' \
-    'typing-extensions==4.15.0 --hash=sha256:f0fa19c6845758ab08074a0cfa8b7aecb71c999ca73d62883bc25cc018c4e548' \
-    > /tmp/probe-requirements.txt && \
-    PIP_CONFIG_FILE=/dev/null python -m pip --isolated install --no-cache-dir \
-      --index-url https://pypi.org/simple --only-binary=:all: --require-hashes \
-      -r /tmp/probe-requirements.txt && python -m pip check
-DOCKERFILE
+# Only the reviewed Dockerfile and wheel lock enter the build context.
+# No project files, authorization SQL, credentials or host environment files.
+build_dir="$(mktemp -d)"
+cp -- Dockerfile.review-runtime "$build_dir/Dockerfile"
+cp -- requirements-live.lock "$build_dir/requirements-live.lock"
+timeout -k 10 300 docker --context default buildx build --builder default --load --platform "$PLATFORM" --pull   -t "$image" "$build_dir"
 timeout 30 docker --context default volume create "$vol" >/dev/null
 timeout 30 docker --context default volume create "$data" >/dev/null
 timeout 30 docker --context default run --platform "$PLATFORM" -d --name "$db" --network none \
@@ -85,7 +84,7 @@ for i in $(seq 1 60); do
   sleep 1
 done
 [[ "$ready" == 1 ]] || { echo "Disposable database not ready" >&2; exit 1; }
-timeout -k 10 120 docker --context default run --platform "$PLATFORM" --rm --name "$probe" --network none --read-only --cap-drop ALL \
+timeout -k 10 240 docker --context default run --platform "$PLATFORM" --rm --name "$probe" --network none --read-only --cap-drop ALL \
   --security-opt no-new-privileges --user 65534:65534 \
   -e PYTHONDONTWRITEBYTECODE=1 \
   -v "$vol:/probe-socket:ro" \

@@ -124,3 +124,89 @@ compilations. The exact PR #52 SQL passed the offline-only artifact
 validation using both hashes. No driver installation, Docker execution,
 authorization SQL execution, Supabase connection, grants, write activation
 or production change was performed.
+
+## Step 50d.84 — worker, identity, snapshot and runtime hardening
+
+Review-only. This supersedes the earlier worker protocol and snapshot
+description for future execution. PR #52's exact SQL bytes and both approved
+hashes are unchanged. No actual authorization SQL or local integration
+harness has been run for this step.
+
+- **F-83-01:** a private Linux AF_UNIX SOCK_SEQPACKET channel uses bounded,
+  atomic JSON messages and an absolute monotonic deadline per phase. No
+  child may connect before explicit parent START; EOF, invalid message or
+  handshake timeout blocks it. After the mutation connection returns its
+  backend identity, only the parent's separate MUTATE message permits the
+  test transaction. Parent start/interruption handling closes control first,
+  checks for a known PID even if start did not return normally, and defers
+  INT/TERM while terminating/reaping a known worker. Timeout or uncertain
+  cleanup is always failure; no automatic retry. No claim of guaranteed
+  cleanup on SIGKILL, uninterruptible OS state, or host loss.
+- **F-83-02:** the parent retains the server PID, UTC backend start timestamp,
+  and session tag *before* releasing MUTATE. The backend PID is cross-checked
+  against libpq. Before and after verifiers query for the tag OR the exact
+  PID/start timestamp, so a mutable application-name change alone cannot
+  hide a lingering test backend. The PID/start are safe session identifiers
+  printed for independent operator inspection; no credentials or content
+  fingerprints are printed. If mutation identity was not retained, execution
+  cannot succeed; no MUTATE message was authorized.
+- **F-83-03:** the server computes data digests and the function/ACL observation
+  in one statement (one statement snapshot). The mutation path begins a
+  REPEATABLE READ transaction and verifies its actual isolation level and
+  a coherent snapshot against the independent preflight before executing
+  the immutable test body. The boundary check and body share the transaction
+  data snapshot; catalog changes and external side effects still require a
+  reviewed quiet window. This is single-session rollback testing, not proof
+  of concurrent READ COMMITTED application's behavior; serialization errors
+  fail closed. The old isolated driver-only scenarios retain ordinary BEGIN.
+- **F-83-04:** Dockerfile.review-runtime pins the independently verified
+  linux/amd64 Python manifest and consumes the single existing
+  requirements-live.lock. The recipe verifies the lock SHA-256 before a
+  hash-enforced wheel-only install, runs pip check, and selects a non-root
+  runtime. The local harness uses a temporary context containing exactly the
+  Dockerfile and lock (no project files or credentials), verified default
+  local builder, fixed platform, and network-none runtime containers. The
+  live connector checks the baked lock bytes before importing Psycopg,
+  then enforces the existing runtime versions. A baked lock is not a host
+  or image attestation; require a trusted build, reviewed image ID/digest,
+  and trusted local runtime before a separately approved live session.
+  Do not use mutable tags or install packages during a live test. The recipe
+  is prepared, not built or run in Step 50d.84.
+
+### Expanded local regression (prepared, not executed)
+
+The isolated synthetic probe still exercises all five prior scenarios. Its
+expanded fixture uses only disposable unrelated tables, two NOLOGIN roles,
+and a trivial dummy function (never invoked). Default PUBLIC EXECUTE on the
+dummy is revoked in its local setup transaction; no EXECUTE grant is issued.
+The SQL under PR #52 is never mounted or loaded. A fixed Unix socket, exact
+PostgreSQL 16.16, network-none runtime, and absence of PG*/DEV DSN variables
+remain mandatory.
+
+The additional cases exercise real coherent row fingerprints including a
+same-count update and restoration, dummy definition/ACL fingerprint and
+effective denial, independent read-only mode (write must fail), PID/start
+verification after changing a synthetic session tag, supervised success
+and failure using distinct local connections/processes, and transaction
+boundary drift rejection. The runtime recipe and exact driver checks are
+also exercised by the local probe. Pure offline tests separately exercise
+start interruption, withheld mutation authorization, malformed identities,
+packet bounds, snapshot mismatch, watchdog timeout and forced child reaping
+using harmless spawned workers with private local IPC only; no driver or
+database is imported or connected in the real IPC tests.
+
+Offline validation at Step 50d.84: 77 runner/worker/metadata tests and 11
+builder-parser tests (88 total), Bash parse and Python compilation. The
+existing offline CI invokes these tests with an empty DEV DSN. No dependency
+installation, Docker build, container launch, integration harness execution,
+authorization SQL execution, Supabase connection, grants, write activation
+or production modification was performed. A new separately approved
+technical/security review and local regression of the exact reviewed head
+are required. Live metadata/preflight, actual RPC, trigger/external effect
+review, quiet window and separate authorization remain mandatory.
+
+The PR #52 artifact was independently rehashed as bytes (18,432 bytes):
+Git blob `cd50eab19d42916991d23a4d03fe0d934988ea05` and SHA-256
+`e9bb20ac49221123c344321bf2634936ac9135b93ed023b1e4b866ec717921f6`.
+No runner invocation with the real artifact was necessary for this
+static comparison.

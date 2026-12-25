@@ -27,7 +27,7 @@ class FakeConnection:
         self.info=SimpleNamespace(transaction_status=0)
     def execute(self, sql, **kwargs):
         self.calls.append(sql)
-        if sql == 'BEGIN':
+        if sql in ('BEGIN','BEGIN ISOLATION LEVEL REPEATABLE READ'):
             self.info.transaction_status=2
             return SimpleNamespace(statusmessage="BEGIN")
         if sql == 'ROLLBACK' and self.fail_on_rollback:
@@ -333,10 +333,8 @@ class HardeningTests(unittest.TestCase):
             acl=[("postgres","postgres",True,False,False,False,"b"*64)]
         conn=SimpleNamespace(info=SimpleNamespace(transaction_status=0))
         def execute(sql):
-            if sql==mod.INTEGRITY_SQL:
-                return SimpleNamespace(fetchall=lambda:rows)
-            if sql==mod.PRIVILEGE_SQL:
-                return SimpleNamespace(fetchall=lambda:acl)
+            if sql==mod.SNAPSHOT_SQL:
+                return SimpleNamespace(fetchall=lambda:[(rows,acl)])
             raise AssertionError("Unexpected query")
         conn.execute=execute
         return conn
@@ -398,12 +396,18 @@ class HardeningTests(unittest.TestCase):
 
     def test_independent_three_phase_success(self):
         snap=(("opaque integrity",),("postgres","postgres",True,False,False,False,"b"*64))
-        with patch.object(mod,"supervise_phase",side_effect=[snap,29,snap]) as phase:
+        def fake_phase(kind, body, tag, expected=None, *, identities):
+            if kind=="test":
+                identities["mutation"]=(42,"2026-12-25T12:00:00+00:00",tag)
+                return 29
+            return snap
+        with patch.object(mod,"supervise_phase",side_effect=fake_phase) as phase:
             self.assertEqual(mod.execute_dev("TEST BODY","b"*64),29)
         self.assertEqual([c.args[0] for c in phase.call_args_list],["before","test","after"])
         self.assertIsNone(phase.call_args_list[0].args[1])
         self.assertEqual(phase.call_args_list[1].args[3],snap)
         self.assertIsNone(phase.call_args_list[2].args[1])
+        self.assertIn("mutation",phase.call_args_list[2].kwargs["identities"])
 
     def test_independent_preflight_failure_blocks_test(self):
         with patch.object(mod,"supervise_phase",side_effect=mod.SafetyError("blocked")) as phase:
@@ -488,17 +492,16 @@ class HardeningTests(unittest.TestCase):
 
     def test_watchdog_timeout_stops_worker(self):
         ctx=unittest.mock.MagicMock()
-        recv,send=unittest.mock.MagicMock(),unittest.mock.MagicMock()
-        ctx.Pipe.return_value=(recv,send)
-        recv.poll.return_value=False
+        parent,child=unittest.mock.MagicMock(),unittest.mock.MagicMock()
         proc=ctx.Process.return_value
         proc.is_alive.side_effect=[True,False,False,False,False]
         with patch.object(mod.multiprocessing,"get_context",return_value=ctx), patch.object(
-                mod.os,"kill") as sig, self.assertRaisesRegex(mod.SafetyError,"phase timed out"):
-            mod.supervise_phase("test","TEST BODY","tag")
-        recv.poll.assert_called_once_with(mod.PHASE_TIMEOUTS["test"])
+                mod.socket,"socketpair",return_value=(parent,child)), patch.object(
+                mod,"send_packet"), patch.object(mod,"recv_packet",side_effect=TimeoutError), patch.object(
+                mod.os,"kill") as sig, self.assertRaisesRegex(mod.SafetyError,"timed out"):
+            mod.supervise_phase("test","TEST BODY","tag",identities={})
         sig.assert_called_once_with(proc.pid,mod.signal.SIGINT)
-        recv.close.assert_called()
+        parent.close.assert_called()
         proc.close.assert_called_once()
 
     def test_watchdog_escalates_if_worker_stuck(self):
@@ -511,17 +514,123 @@ class HardeningTests(unittest.TestCase):
 
     def test_watchdog_rejects_failed_worker_payload(self):
         ctx=unittest.mock.MagicMock()
-        recv,send=unittest.mock.MagicMock(),unittest.mock.MagicMock()
-        ctx.Pipe.return_value=(recv,send)
-        recv.poll.return_value=True
-        recv.recv.return_value=(False,None)
+        parent,child=unittest.mock.MagicMock(),unittest.mock.MagicMock()
         proc=ctx.Process.return_value
         proc.exitcode=0
         proc.is_alive.return_value=False
-        with patch.object(mod.multiprocessing,"get_context",return_value=ctx):
+        with patch.object(mod.multiprocessing,"get_context",return_value=ctx),patch.object(
+                mod.socket,"socketpair",return_value=(parent,child)),patch.object(
+                mod,"send_packet"),patch.object(mod,"recv_packet",return_value={"kind":"failure"}):
             with self.assertRaisesRegex(mod.SafetyError,"phase failed"):
                 mod.supervise_phase("before",None,"tag")
 
+    def test_partial_start_interrupt_never_sends_start(self):
+        ctx=unittest.mock.MagicMock()
+        parent,child=unittest.mock.MagicMock(),unittest.mock.MagicMock()
+        proc=ctx.Process.return_value
+        proc.pid=123
+        proc.start.side_effect=KeyboardInterrupt
+        proc.is_alive.return_value=False
+        with patch.object(mod.multiprocessing,"get_context",return_value=ctx),patch.object(
+                mod.socket,"socketpair",return_value=(parent,child)),patch.object(
+                mod,"send_packet") as send,patch.object(mod,"stop_worker") as stop:
+            with self.assertRaises(KeyboardInterrupt):
+                mod.supervise_phase("test","TEST BODY","tag",identities={})
+        send.assert_not_called()
+        stop.assert_called_once_with(proc)
+        parent.close.assert_called_once()
+
+    def test_child_missing_start_cannot_call_connector(self):
+        channel=unittest.mock.MagicMock()
+        with patch.object(mod,"recv_packet",side_effect=TimeoutError),patch.object(
+                mod,"send_packet") as send:
+            work=unittest.mock.Mock()
+            mod.phase_worker(channel,"test","TEST BODY","tag",None,None,work=work)
+        work.assert_not_called()
+        self.assertEqual(send.call_args.args[1],{"kind":"failure"})
+        channel.close.assert_called_once()
+
+    def test_child_missing_mutation_ack_never_executes_body(self):
+        channel=unittest.mock.MagicMock()
+        actions=[]
+        def work(phase,body,tag,expected,*,identity,authorize):
+            actions.append("connected")
+            authorize((42,"2026-12-25T12:00:00+00:00",tag))
+            actions.append("mutation")
+        with patch.object(mod,"recv_packet",side_effect=[{"kind":"start"},TimeoutError]),patch.object(
+                mod,"send_packet"):
+            mod.phase_worker(channel,"test","TEST BODY","tag",None,None,work=work)
+        self.assertEqual(actions,["connected"])
+
+    def test_parent_retains_identity_before_mutation_ack(self):
+        ctx=unittest.mock.MagicMock()
+        parent,child=unittest.mock.MagicMock(),unittest.mock.MagicMock()
+        proc=ctx.Process.return_value
+        proc.exitcode=0
+        proc.is_alive.return_value=False
+        ids={}
+        identity=(42,"2026-12-25T12:00:00+00:00","tag")
+        def send(_channel,msg,_deadline):
+            if msg["kind"]=="mutate":
+                self.assertEqual(ids["mutation"],identity)
+        with patch.object(mod.multiprocessing,"get_context",return_value=ctx),patch.object(
+                mod.socket,"socketpair",return_value=(parent,child)),patch.object(
+                mod,"send_packet",side_effect=send),patch.object(mod,"recv_packet",side_effect=[
+                    {"kind":"ready","identity":identity},{"kind":"result","value":29}]):
+            self.assertEqual(mod.supervise_phase("test","TEST BODY","tag",identities=ids),29)
+
+    def test_parent_malformed_identity_never_releases_mutation(self):
+        ctx=unittest.mock.MagicMock()
+        parent,child=unittest.mock.MagicMock(),unittest.mock.MagicMock()
+        proc=ctx.Process.return_value
+        proc.is_alive.return_value=False
+        with patch.object(mod.multiprocessing,"get_context",return_value=ctx),patch.object(
+                mod.socket,"socketpair",return_value=(parent,child)),patch.object(
+                mod,"send_packet") as send,patch.object(mod,"recv_packet",return_value={
+                    "kind":"ready","identity":[42,"invalid","tag"]}):
+            with self.assertRaises(mod.SafetyError):
+                mod.supervise_phase("test","TEST BODY","tag",identities={})
+        self.assertEqual([c.args[1]["kind"] for c in send.call_args_list],["start"])
+
+    def test_rollback_after_drift_at_transaction_entry(self):
+        conn=FakeConnection()
+        with self.assertRaisesRegex(mod.SafetyError,"Test failure"):
+            mod.run_session(conn,"TEST BODY",transaction_reader=lambda _:(99,)*7)
+        self.assertIn("BEGIN ISOLATION LEVEL REPEATABLE READ",conn.calls)
+        self.assertNotIn("TEST BODY",conn.calls)
+        self.assertIn("ROLLBACK",conn.calls)
+        self.assertTrue(conn.closed)
+
+    def test_transaction_snapshot_matches_and_uses_repeatable_read(self):
+        conn=FakeConnection()
+        def reader(c):
+            self.assertEqual(c.info.transaction_status,2)
+            return (10,)*7
+        self.assertEqual(mod.run_session(conn,"TEST BODY",transaction_reader=reader),29)
+        self.assertIn("BEGIN ISOLATION LEVEL REPEATABLE READ",conn.calls)
+
+    def test_single_coherent_snapshot_query(self):
+        conn=self.snapshot_connection()
+        conn.execute=unittest.mock.Mock(wraps=conn.execute)
+        mod.read_snapshot(conn)
+        conn.execute.assert_called_once_with(mod.SNAPSHOT_SQL)
+
+    def test_backend_absence_uses_pid_and_start_even_if_tag_changes(self):
+        identity=(42,"2026-12-25T12:00:00+00:00","tag")
+        conn=SimpleNamespace(info=SimpleNamespace(transaction_status=0))
+        conn.execute=unittest.mock.Mock(return_value=SimpleNamespace(fetchone=lambda:(1,)))
+        with self.assertRaisesRegex(mod.SafetyError,"backend still present"):
+            mod.check_backend_absence(conn,"tag",identity)
+        conn.execute.assert_called_once_with(mod.ACTIVE_TEST_SQL,("tag",42,identity[1]))
+
+    def test_backend_identity_matches_libpq_pid_and_tag(self):
+        from datetime import datetime,timezone
+        conn=SimpleNamespace(info=SimpleNamespace(transaction_status=0,backend_pid=42))
+        conn.execute=lambda _sql:SimpleNamespace(fetchall=lambda:[(42,datetime(2026,12,25,tzinfo=timezone.utc),"tag")])
+        self.assertEqual(mod.read_backend_identity(conn,"tag"),(42,"2026-12-25T00:00:00+00:00","tag"))
+        conn.info.backend_pid=99
+        with self.assertRaisesRegex(mod.SafetyError,"identity mismatch"):
+            mod.read_backend_identity(conn,"tag")
 
     def fake_driver(self, tls=True, settings=None):
         from types import ModuleType
@@ -545,7 +654,7 @@ class HardeningTests(unittest.TestCase):
     def test_live_connect_fixed_settings(self):
         driver,conninfo,conn=self.fake_driver()
         with patch.dict(mod.sys.modules,{"psycopg":driver,"psycopg.conninfo":conninfo}), patch.dict(
-                mod.os.environ,{"HG_DEV_ROLLBACK_DSN":"dummy"},clear=True),patch.object(mod,"verify_runtime"):
+                mod.os.environ,{"HG_DEV_ROLLBACK_DSN":"dummy"},clear=True),patch.object(mod,"verify_runtime_lock"),patch.object(mod,"verify_runtime"):
             self.assertIs(mod.connect_dev("tag"),conn)
         driver.connect.assert_called_once_with("dummy",autocommit=True,connect_timeout=5,
               options=mod.SESSION_OPTIONS+" -c default_transaction_read_only=off",
@@ -554,14 +663,14 @@ class HardeningTests(unittest.TestCase):
     def test_live_read_only_verifier_settings(self):
         driver,conninfo,conn=self.fake_driver(settings=("35s","3s","45s","tag","UTC","ISO, YMD","pg_catalog","on"))
         with patch.dict(mod.sys.modules,{"psycopg":driver,"psycopg.conninfo":conninfo}), patch.dict(
-                mod.os.environ,{"HG_DEV_ROLLBACK_DSN":"dummy"},clear=True),patch.object(mod,"verify_runtime"):
+                mod.os.environ,{"HG_DEV_ROLLBACK_DSN":"dummy"},clear=True),patch.object(mod,"verify_runtime_lock"),patch.object(mod,"verify_runtime"):
             self.assertIs(mod.connect_dev("tag",read_only=True),conn)
         self.assertTrue(driver.connect.call_args.kwargs["options"].endswith("default_transaction_read_only=on"))
 
     def test_live_connect_rejects_non_tls_and_closes(self):
         driver,conninfo,conn=self.fake_driver(tls=False)
         with patch.dict(mod.sys.modules,{"psycopg":driver,"psycopg.conninfo":conninfo}), patch.dict(
-                mod.os.environ,{"HG_DEV_ROLLBACK_DSN":"dummy"},clear=True),patch.object(mod,"verify_runtime"):
+                mod.os.environ,{"HG_DEV_ROLLBACK_DSN":"dummy"},clear=True),patch.object(mod,"verify_runtime_lock"),patch.object(mod,"verify_runtime"):
             with self.assertRaisesRegex(mod.SafetyError,"TLS"):
                 mod.connect_dev("tag")
         self.assertTrue(conn.closed)
@@ -570,7 +679,7 @@ class HardeningTests(unittest.TestCase):
     def test_live_connect_runtime_mismatch_never_connects(self):
         driver,conninfo,conn=self.fake_driver()
         with patch.dict(mod.sys.modules,{"psycopg":driver,"psycopg.conninfo":conninfo}),patch.object(
-                mod,"verify_runtime",side_effect=mod.SafetyError("mismatch")):
+                mod,"verify_runtime_lock"),patch.object(mod,"verify_runtime",side_effect=mod.SafetyError("mismatch")):
             with self.assertRaisesRegex(mod.SafetyError,"runtime"):
                 mod.connect_dev("tag")
         driver.connect.assert_not_called()
@@ -578,7 +687,7 @@ class HardeningTests(unittest.TestCase):
     def test_live_connect_timeout_mismatch_closes(self):
         driver,conninfo,conn=self.fake_driver(settings=("0","3s","45s","tag","UTC","ISO, YMD","pg_catalog","off"))
         with patch.dict(mod.sys.modules,{"psycopg":driver,"psycopg.conninfo":conninfo}), patch.dict(
-                mod.os.environ,{"HG_DEV_ROLLBACK_DSN":"dummy"},clear=True),patch.object(mod,"verify_runtime"):
+                mod.os.environ,{"HG_DEV_ROLLBACK_DSN":"dummy"},clear=True),patch.object(mod,"verify_runtime_lock"),patch.object(mod,"verify_runtime"):
             with self.assertRaisesRegex(mod.SafetyError,"session settings"):
                 mod.connect_dev("tag")
         self.assertTrue(conn.closed)
@@ -586,11 +695,140 @@ class HardeningTests(unittest.TestCase):
     def test_live_connect_inherited_override_blocks(self):
         driver,conninfo,conn=self.fake_driver()
         with patch.dict(mod.sys.modules,{"psycopg":driver,"psycopg.conninfo":conninfo}), patch.dict(
-                mod.os.environ,{"HG_DEV_ROLLBACK_DSN":"dummy","PGHOSTADDR":"x"},clear=True),patch.object(
+                mod.os.environ,{"HG_DEV_ROLLBACK_DSN":"dummy","PGHOSTADDR":"x"},clear=True),patch.object(mod,"verify_runtime_lock"),patch.object(
                 mod,"verify_runtime"):
             with self.assertRaisesRegex(mod.SafetyError,"Inherited"):
                 mod.connect_dev("tag")
         driver.connect.assert_not_called()
+
+
+    def test_reviewed_runtime_lock_exact(self):
+        with patch.object(mod,"RUNTIME_LOCK_PATH",Path(__file__).with_name("requirements-live.lock")):
+            mod.verify_runtime_lock()
+
+    def test_reviewed_runtime_lock_drift(self):
+        with TemporaryDirectory() as directory:
+            path=Path(directory)/"requirements-live.lock"
+            path.write_text("modified")
+            with patch.object(mod,"RUNTIME_LOCK_PATH",path), self.assertRaisesRegex(
+                    mod.SafetyError,"lock differs"):
+                mod.verify_runtime_lock()
+
+
+    def test_runtime_recipe_uses_verified_lock_and_immutable_image(self):
+        recipe=Path(__file__).with_name("Dockerfile.review-runtime").read_text()
+        self.assertIn("FROM python@sha256:139b4d7d7a59d354cc889099e972f4b3e1652b71ee03209024e74c76660d8ac7",recipe)
+        self.assertIn(mod.RUNTIME_LOCK_SHA256,recipe)
+        self.assertIn("--only-binary=:all: --require-hashes",recipe)
+        self.assertIn("python -m pip check",recipe)
+        self.assertIn("USER 65534:65534",recipe)
+
+    def test_missing_lock_blocks_before_driver_import(self):
+        with TemporaryDirectory() as directory, patch.object(
+                mod,"RUNTIME_LOCK_PATH",Path(directory)/"missing"), patch.object(
+                mod,"verify_runtime") as verify:
+            with self.assertRaisesRegex(mod.SafetyError,"runtime unavailable"):
+                mod.connect_dev("tag")
+        verify.assert_not_called()
+
+
+# Pure IPC/process tests. These entry points never import Psycopg or connect
+# to any database; only private AF_UNIX socketpairs and synthetic messages.
+def no_database_phase(phase, body, tag, expected, *, identity, authorize):
+    if phase == "test":
+        authorize((42,"2026-12-25T12:00:00+00:00",tag))
+        return 29
+    return ("synthetic",identity)
+
+
+def no_database_worker(channel, phase, body, tag, expected, identity):
+    mod.phase_worker(channel,phase,body,tag,expected,identity,work=no_database_phase)
+
+
+def stalled_no_database_worker(channel, phase, body, tag, expected, identity):
+    # A disposable process, not a query/DB session. Survive INT/TERM to verify
+    # the final kill branch and prove the child is reaped.
+    mod.signal.signal(mod.signal.SIGINT,mod.signal.SIG_IGN)
+    mod.signal.signal(mod.signal.SIGTERM,mod.signal.SIG_IGN)
+    try:
+        mod.recv_packet(channel,mod.time.monotonic()+5)
+        mod.time.sleep(30)
+    finally:
+        channel.close()
+
+
+class ProcessProtocolTests(unittest.TestCase):
+    def test_real_spawn_start_identity_mutate_result_no_database(self):
+        identities={}
+        before=mod.supervise_phase("before",None,"ipc-tag",identities=identities,
+                                   worker_entry=no_database_worker)
+        self.assertEqual(before,("synthetic",None))
+        self.assertEqual(mod.supervise_phase("test","not SQL","ipc-tag",before,
+            identities=identities,worker_entry=no_database_worker),29)
+        self.assertEqual(identities["mutation"],(42,"2026-12-25T12:00:00+00:00","ipc-tag"))
+        after=mod.supervise_phase("after",None,"ipc-tag",identities=identities,
+                                  worker_entry=no_database_worker)
+        self.assertEqual(after,("synthetic",identities["mutation"]))
+
+    def test_real_spawn_wrong_start_rejected(self):
+        parent,child=mod.socket.socketpair(mod.socket.AF_UNIX,mod.socket.SOCK_SEQPACKET)
+        proc=mod.multiprocessing.get_context("spawn").Process(target=no_database_worker,
+            args=(child,"test","not SQL","ipc-tag",None,None))
+        try:
+            proc.start()
+            child.close()
+            deadline=mod.time.monotonic()+5
+            mod.send_packet(parent,{"kind":"abort"},deadline)
+            self.assertEqual(mod.recv_packet(parent,deadline),{"kind":"failure"})
+            proc.join(5)
+            self.assertEqual(proc.exitcode,0)
+        finally:
+            parent.close()
+            child.close()
+            mod.stop_worker(proc)
+            proc.close()
+
+    def test_real_spawn_mutation_not_released(self):
+        parent,child=mod.socket.socketpair(mod.socket.AF_UNIX,mod.socket.SOCK_SEQPACKET)
+        proc=mod.multiprocessing.get_context("spawn").Process(target=no_database_worker,
+            args=(child,"test","not SQL","ipc-tag",None,None))
+        try:
+            proc.start()
+            child.close()
+            deadline=mod.time.monotonic()+5
+            mod.send_packet(parent,{"kind":"start"},deadline)
+            self.assertEqual(mod.recv_packet(parent,deadline),{"kind":"ready",
+                "identity":[42,"2026-12-25T12:00:00+00:00","ipc-tag"]})
+            mod.send_packet(parent,{"kind":"abort"},deadline)
+            self.assertEqual(mod.recv_packet(parent,deadline),{"kind":"failure"})
+            proc.join(5)
+            self.assertEqual(proc.exitcode,0)
+        finally:
+            parent.close()
+            child.close()
+            mod.stop_worker(proc)
+            proc.close()
+
+    def test_real_spawn_timeout_reaps_disposable_worker(self):
+        before={p.pid for p in mod.multiprocessing.active_children()}
+        with patch.dict(mod.PHASE_TIMEOUTS,{"before":2}),patch.object(mod,"STOP_GRACE",0.2):
+            with self.assertRaisesRegex(mod.SafetyError,"timed out"):
+                mod.supervise_phase("before",None,"ipc-tag",worker_entry=stalled_no_database_worker)
+        self.assertEqual({p.pid for p in mod.multiprocessing.active_children()},before)
+
+    def test_packet_message_limit_and_invalid_json(self):
+        parent,child=mod.socket.socketpair(mod.socket.AF_UNIX,mod.socket.SOCK_SEQPACKET)
+        try:
+            deadline=mod.time.monotonic()+2
+            with self.assertRaisesRegex(mod.SafetyError,"size"):
+                mod.send_packet(parent,{"kind":"x","value":"x"*mod.MAX_PACKET},deadline)
+            child.send(b'not json')
+            with self.assertRaises(ValueError):
+                mod.recv_packet(parent,deadline)
+        finally:
+            parent.close()
+            child.close()
+
 
 if __name__=="__main__":
     unittest.main()

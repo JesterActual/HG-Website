@@ -8,14 +8,22 @@ from __future__ import annotations
 import argparse
 import hashlib
 import importlib.metadata
+import json
+from datetime import datetime, timedelta
 import multiprocessing
 import os
 import platform
 import signal
+import socket
+import time
 import uuid
 from pathlib import Path
 import re
 import sys
+
+class SafetyError(RuntimeError):
+    pass
+
 
 PROJECT_REF = "msyfebqblforuvohwxpr"
 DIRECT_HOST = f"db.{PROJECT_REF}.supabase.co"
@@ -27,12 +35,16 @@ PYTHON_VERSION = (3, 12, 16)
 PSYCOPG_VERSION = "3.2.9"
 LIBPQ_VERSION = 170005
 TYPING_EXTENSIONS_VERSION = "4.15.0"
+RUNTIME_LOCK_PATH = Path("/opt/hg-reviewed-runtime/requirements-live.lock")
+RUNTIME_LOCK_SHA256 = "e1241b65be82b20333f796a1322d044a1fea70a54ae1fed0c4c68f8e491ed090"
 # Fixed connection options are supplied by this program, never by the DSN.
 SESSION_OPTIONS = ("-c statement_timeout=35000 -c lock_timeout=3000 "
                    "-c idle_in_transaction_session_timeout=45000 "
                    "-c TimeZone=UTC -c DateStyle=ISO,YMD -c search_path=pg_catalog")
 PHASE_TIMEOUTS = {"before": 50, "test": 180, "after": 50}
 STOP_GRACE = 5
+HANDSHAKE_TIMEOUT = 10
+MAX_PACKET = 8192
 RPC_SIGNATURE = "public.hg_admin_change_authorization(uuid,text,text,text,text,bigint,text)"
 INTEGRITY_TABLES = (
     "auth.users", "auth.sessions", "auth.mfa_factors",
@@ -44,16 +56,24 @@ INTEGRITY_TABLES = (
 # The server returns counts and ordered digests of fixed-width row hashes, not
 # user records. Sort with the C collation; multiplicity is preserved. All ten
 # reads share a statement snapshot. Only fixed source-code identifiers enter SQL.
-INTEGRITY_SQL = "\nUNION ALL\n".join(
-    f"""SELECT '{table}' AS table_name, count(*) AS row_count,
-      pg_catalog.encode(pg_catalog.sha256(pg_catalog.convert_to(
-        coalesce(pg_catalog.string_agg(row_hash, '' ORDER BY row_hash COLLATE "C"), ''),
-        'UTF8')), 'hex') AS digest
-      FROM (SELECT pg_catalog.encode(pg_catalog.sha256(
-        pg_catalog.convert_to(pg_catalog.to_jsonb(t)::text, 'UTF8')), 'hex') AS row_hash
-        FROM {table} AS t) AS hashed"""
-    for table in INTEGRITY_TABLES
-)
+def make_integrity_sql(tables):
+    # Internal fixed code identifiers only. No CLI/environment override.
+    if not tables or len(set(tables)) != len(tables) or any(
+            not re.fullmatch(r"[a-z_][a-z0-9_]*\.[a-z_][a-z0-9_]*", t) for t in tables):
+        raise SafetyError("Invalid integrity table identifiers")
+    return "\nUNION ALL\n".join(
+        f"""SELECT '{table}' AS table_name, count(*) AS row_count,
+          pg_catalog.encode(pg_catalog.sha256(pg_catalog.convert_to(
+            coalesce(pg_catalog.string_agg(row_hash, '' ORDER BY row_hash COLLATE "C"), ''),
+            'UTF8')), 'hex') AS digest
+          FROM (SELECT pg_catalog.encode(pg_catalog.sha256(
+            pg_catalog.convert_to(pg_catalog.to_jsonb(t)::text, 'UTF8')), 'hex') AS row_hash
+            FROM {table} AS t) AS hashed"""
+        for table in tables
+    )
+
+
+INTEGRITY_SQL = make_integrity_sql(INTEGRITY_TABLES)
 # Verify effective privileges rather than merely searching ACL text.
 # Fingerprint the full function definition/owner/ACL, including grantors.
 PRIVILEGE_SQL = f"""SELECT current_user, session_user, p.prosecdef,
@@ -68,8 +88,27 @@ PRIVILEGE_SQL = f"""SELECT current_user, session_user, p.prosecdef,
       'UTF8')), 'hex')
   FROM pg_catalog.pg_proc p
   WHERE p.oid = pg_catalog.to_regprocedure('{RPC_SIGNATURE}')"""
+def make_snapshot_sql(integrity_sql, privilege_sql):
+    # One statement, one MVCC snapshot for data and catalog observations.
+    return f"""WITH integrity AS ({integrity_sql}),
+      acl(login_role, session_role, definer, anon_exec, auth_exec, public_exec, fingerprint)
+        AS ({privilege_sql})
+      SELECT
+        (SELECT pg_catalog.jsonb_agg(
+          pg_catalog.jsonb_build_array(table_name, row_count, digest)
+          ORDER BY table_name COLLATE "C") FROM integrity),
+        (SELECT pg_catalog.jsonb_agg(pg_catalog.jsonb_build_array(
+          login_role, session_role, definer, anon_exec, auth_exec, public_exec, fingerprint))
+          FROM acl)"""
+
+
+SNAPSHOT_SQL = make_snapshot_sql(INTEGRITY_SQL, PRIVILEGE_SQL)
+BACKEND_IDENTITY_SQL = """SELECT pid, backend_start, application_name
+    FROM pg_catalog.pg_stat_activity WHERE pid = pg_catalog.pg_backend_pid()"""
 ACTIVE_TEST_SQL = """SELECT count(*) FROM pg_catalog.pg_stat_activity
-    WHERE application_name = %s AND pid <> pg_catalog.pg_backend_pid()"""
+    WHERE (application_name = %s
+      OR (pid = %s AND backend_start = %s::timestamptz))
+      AND pid <> pg_catalog.pg_backend_pid()"""
 BASELINE_SQL = """SELECT
     (SELECT count(*) FROM auth.users),
     (SELECT count(*) FROM auth.sessions),
@@ -79,10 +118,6 @@ BASELINE_SQL = """SELECT
     (SELECT count(*) FROM app_private.member_permission_revisions),
     (SELECT count(*) FROM app_private.permission_audit_events)
 """
-
-
-class SafetyError(RuntimeError):
-    pass
 
 
 def git_blob_sha1(data: bytes) -> str:
@@ -149,30 +184,47 @@ def count_baseline(conn) -> tuple:
     return values
 
 
-def read_snapshot(conn) -> tuple:
-    require_state(conn, 0)
-    rows = conn.execute(INTEGRITY_SQL).fetchall()
-    if len(rows) != len(INTEGRITY_TABLES):
+def read_snapshot_for(conn, query, tables, user, expected_state=0):
+    require_state(conn, expected_state)
+    result = conn.execute(query).fetchall()
+    if len(result) != 1 or len(result[0]) != 2:
+        raise SafetyError("Incomplete integrity/privilege snapshot")
+    rows, acl = result[0]
+    if not isinstance(rows, (list, tuple)) or len(rows) != len(tables):
         raise SafetyError("Incomplete integrity snapshot")
     names = set()
-    for name, count, digest in rows:
-        if (name not in INTEGRITY_TABLES or name in names
+    for row in rows:
+        if not isinstance(row, (list, tuple)) or len(row) != 3:
+            raise SafetyError("Malformed integrity snapshot")
+        name, count, digest = row
+        if (name not in tables or name in names
                 or type(count) is not int or count < 0
                 or not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest)):
             raise SafetyError("Malformed integrity snapshot")
         names.add(name)
-    acl = conn.execute(PRIVILEGE_SQL).fetchall()
-    if (len(acl) != 1 or len(acl[0]) != 7
-            or tuple(acl[0][:2]) != ("postgres", "postgres")
+    if (not isinstance(acl, (list, tuple)) or len(acl) != 1
+            or not isinstance(acl[0], (list, tuple)) or len(acl[0]) != 7
+            or tuple(acl[0][:2]) != (user, user)
             or acl[0][2] is not True or any(x is not False for x in acl[0][3:6])
             or not isinstance(acl[0][6], str) or not re.fullmatch(r"[0-9a-f]{64}", acl[0][6])):
         raise SafetyError("DEV RPC identity or EXECUTE privileges not verified")
-    require_state(conn, 0)
+    require_state(conn, expected_state)
     return tuple(sorted(tuple(row) for row in rows)), tuple(acl[0])
 
 
+def read_snapshot(conn, expected_state=0):
+    return read_snapshot_for(conn, SNAPSHOT_SQL, INTEGRITY_TABLES, "postgres", expected_state)
+
+
+def read_transaction_snapshot(conn):
+    require_state(conn, 2)
+    if tuple(conn.execute("SELECT pg_catalog.current_setting('transaction_isolation')").fetchone()) != ("repeatable read",):
+        raise SafetyError("Unexpected mutation transaction isolation")
+    return read_snapshot(conn, expected_state=2)
+
+
 def run_session(conn, sql_body: str, *, baseline_reader=count_baseline,
-                expected_baseline=None) -> int:
+                expected_baseline=None, transaction_reader=None) -> int:
     """One dedicated autocommit connection, explicit ROLLBACK on every path.
 
     Driver must support multi-statement cursor.nextset(). Failure to issue
@@ -198,8 +250,13 @@ def run_session(conn, sql_body: str, *, baseline_reader=count_baseline,
         if expected_baseline is not None and before != expected_baseline:
             raise SafetyError("Independent baseline differs before BEGIN")
         attempted_begin = True
-        conn.execute("BEGIN")
+        conn.execute("BEGIN ISOLATION LEVEL REPEATABLE READ" if transaction_reader else "BEGIN")
         require_state(conn, 2)
+        if transaction_reader is not None:
+            # Recheck inside the same transaction/snapshot used for the test.
+            if transaction_reader(conn) != before:
+                raise SafetyError("Integrity or RPC fingerprint drift at transaction entry")
+            require_state(conn, 2)
         cur = conn.execute(sql_body, prepare=False)
         while True:
             if cur.description:
@@ -253,6 +310,17 @@ def run_session(conn, sql_body: str, *, baseline_reader=count_baseline,
     return EXPECTED_TESTS
 
 
+def verify_runtime_lock() -> None:
+    # Check the immutable recipe input before importing the driver. A marker
+    # is not image attestation: the operator must use the trusted built image.
+    try:
+        data = RUNTIME_LOCK_PATH.read_bytes()
+    except OSError:
+        raise SafetyError("Reviewed runtime lock missing") from None
+    if hashlib.sha256(data).hexdigest() != RUNTIME_LOCK_SHA256:
+        raise SafetyError("Reviewed runtime lock differs")
+
+
 def verify_runtime(psycopg) -> None:
     # Reuse precisely the verified Linux binary-wheel environment; metadata
     # is a runtime guard, not an attestation of the installed package bytes.
@@ -270,6 +338,7 @@ def verify_runtime(psycopg) -> None:
 
 def connect_dev(application_name: str, *, read_only: bool = False):
     try:
+        verify_runtime_lock()
         import psycopg
         from psycopg.conninfo import conninfo_to_dict
         verify_runtime(psycopg)
@@ -316,41 +385,129 @@ def connect_dev(application_name: str, *, read_only: bool = False):
     return conn
 
 
-def phase_work(phase, sql_body, tag, expected):
-    # Each invocation uses a separate connection and process. The verifier
-    # never loads or executes the test body. A unique tag enables an explicit
-    # absence check for the mutation backend, even after a client interruption.
+def validate_backend_identity(identity, tag):
+    if (not isinstance(identity, (tuple, list)) or len(identity) != 3
+            or type(identity[0]) is not int or not 0 < identity[0] <= 2147483647
+            or not isinstance(identity[1], str) or len(identity[1]) > 40
+            or identity[2] != tag):
+        raise SafetyError("Invalid mutation backend identity")
+    try:
+        stamp = datetime.fromisoformat(identity[1])
+        if stamp.utcoffset() != timedelta(0):
+            raise ValueError("Expected UTC backend timestamp")
+    except (ValueError, TypeError, OverflowError):
+        raise SafetyError("Invalid backend start timestamp") from None
+    return tuple(identity)
+
+
+def read_backend_identity(conn, tag):
+    require_state(conn, 0)
+    rows = conn.execute(BACKEND_IDENTITY_SQL).fetchall()
+    if len(rows) != 1 or len(rows[0]) != 3:
+        raise SafetyError("Mutation backend identity missing")
+    pid, started, app = rows[0]
+    if pid != conn.info.backend_pid or not isinstance(started, datetime):
+        raise SafetyError("Mutation backend identity mismatch")
+    require_state(conn, 0)
+    return validate_backend_identity((pid, started.isoformat(), app), tag)
+
+
+def check_backend_absence(conn, tag, identity):
+    pid, started, _ = validate_backend_identity(identity, tag) if identity is not None else (None, None, tag)
+    if tuple(conn.execute(ACTIVE_TEST_SQL, (tag, pid, started)).fetchone()) != (0,):
+        raise SafetyError("Mutation backend still present; inspect DEV independently")
+    require_state(conn, 0)
+
+
+def phase_work(phase, sql_body, tag, expected, *, identity=None, authorize=None,
+               connector=None, snapshot_reader=None, transaction_reader=None):
+    # Internal dependency injection is for local synthetic fixtures only.
+    # The live CLI always uses the fixed default connector and SQL.
     if phase not in PHASE_TIMEOUTS or (phase != "test" and sql_body is not None):
         raise SafetyError("Invalid worker phase")
+    connector = connect_dev if connector is None else connector
+    snapshot_reader = read_snapshot if snapshot_reader is None else snapshot_reader
+    transaction_reader = read_transaction_snapshot if transaction_reader is None else transaction_reader
     name = tag if phase == "test" else f"{tag}-{phase}"
-    conn = connect_dev(name, read_only=phase != "test")
-    if phase == "test":
-        return run_session(conn, sql_body, baseline_reader=read_snapshot,
-                           expected_baseline=expected)
+    conn = connector(name, read_only=phase != "test")
     try:
-        if tuple(conn.execute(ACTIVE_TEST_SQL, (tag,)).fetchone()) != (0,):
-            raise SafetyError("Mutation backend still present; inspect DEV independently")
-        snapshot = read_snapshot(conn)
-        return snapshot
+        if phase == "test":
+            if authorize is None:
+                raise SafetyError("Parent mutation authorization missing")
+            # Parent MUST retain the identity before permitting BEGIN.
+            authorize(read_backend_identity(conn, tag))
+            return run_session(conn, sql_body, baseline_reader=snapshot_reader,
+                               expected_baseline=expected, transaction_reader=transaction_reader)
+        check_backend_absence(conn, tag, identity)
+        return snapshot_reader(conn)
     finally:
-        conn.close()
         if conn.closed is not True:
-            raise SafetyError("Verifier connection closure unverified")
+            conn.close()
+        if conn.closed is not True:
+            raise SafetyError("Worker connection closure unverified")
 
 
-def phase_worker(pipe, phase, sql_body, tag, expected):
+def freeze(value):
+    return tuple(freeze(x) for x in value) if isinstance(value, list) else value
+
+
+def remaining(deadline):
+    seconds = deadline - time.monotonic()
+    if seconds <= 0:
+        raise SafetyError("Worker phase timed out")
+    return seconds
+
+
+def send_packet(channel, message, deadline):
+    # Linux AF_UNIX SOCK_SEQPACKET keeps each bounded JSON message atomic.
+    # No unbounded pipe recv after a readiness poll and no pickle input.
+    payload = json.dumps(message, separators=(",", ":"), allow_nan=False).encode()
+    if not payload or len(payload) > MAX_PACKET:
+        raise SafetyError("Invalid worker message size")
+    channel.settimeout(remaining(deadline))
+    if channel.send(payload) != len(payload):
+        raise SafetyError("Incomplete worker message")
+
+
+def recv_packet(channel, deadline):
+    channel.settimeout(remaining(deadline))
+    data = channel.recv(MAX_PACKET + 1)
+    if not data or len(data) > MAX_PACKET:
+        raise SafetyError("Missing or oversized worker message")
+    value = json.loads(data)
+    if not isinstance(value, dict) or not isinstance(value.get("kind"), str):
+        raise SafetyError("Malformed worker message")
+    return value
+
+
+def phase_worker(channel, phase, sql_body, tag, expected, identity, *, work=phase_work):
     try:
-        pipe.send((True, phase_work(phase, sql_body, tag, expected)))
+        # A worker spawned during an interrupted start cannot even connect
+        # without a complete parent START message. EOF/timeout fails closed.
+        if recv_packet(channel, time.monotonic() + HANDSHAKE_TIMEOUT) != {"kind": "start"}:
+            raise SafetyError("Parent start authorization missing")
+
+        def authorize(backend):
+            deadline = time.monotonic() + HANDSHAKE_TIMEOUT
+            send_packet(channel, {"kind": "ready", "identity": backend}, deadline)
+            if recv_packet(channel, deadline) != {"kind": "mutate"}:
+                raise SafetyError("Parent mutation authorization missing")
+
+        value = work(phase, sql_body, tag, expected, identity=identity, authorize=authorize)
+        send_packet(channel, {"kind": "result", "value": value},
+                    time.monotonic() + HANDSHAKE_TIMEOUT)
     except BaseException:
-        # Deliberately withhold driver exceptions, DSN, result rows and hashes.
-        pipe.send((False, None))
+        # No DSN, driver diagnostics, raw records or fingerprints in logs.
+        try:
+            send_packet(channel, {"kind": "failure"}, time.monotonic() + 1)
+        except BaseException:
+            pass
     finally:
-        pipe.close()
+        channel.close()
 
 
 def stop_worker(proc):
     if proc.is_alive():
-        # First allow Python/Psycopg to unwind and attempt its finally path.
         try:
             os.kill(proc.pid, signal.SIGINT)
         except ProcessLookupError:
@@ -366,58 +523,83 @@ def stop_worker(proc):
         raise SafetyError("Worker termination unverified; inspect DEV independently")
 
 
-def supervise_phase(phase, sql_body, tag, expected=None):
+def supervise_phase(phase, sql_body, tag, expected=None, *, identities=None,
+                    worker_entry=phase_worker):
+    if phase not in PHASE_TIMEOUTS:
+        raise SafetyError("Unknown phase")
+    if phase == "test" and identities is None:
+        raise SafetyError("Mutation identity retention required")
+    identity = identities.get("mutation") if identities is not None else None
     ctx = multiprocessing.get_context("spawn")
-    recv, send = ctx.Pipe(duplex=False)
-    proc = ctx.Process(target=phase_worker, args=(send, phase, sql_body, tag, expected))
+    parent, child = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+    proc = ctx.Process(target=worker_entry, args=(child, phase, sql_body, tag, expected, identity))
+    deadline = time.monotonic() + PHASE_TIMEOUTS[phase]
     started = False
     try:
         proc.start()
         started = True
-        send.close()
-        # The independent watchdog covers client stalls, not just server-side
-        # statement limits. A timeout is always a failure even if cleanup works.
-        if not recv.poll(PHASE_TIMEOUTS[phase]):
-            raise SafetyError(f"{phase} phase timed out; inspect DEV independently")
-        ok, value = recv.recv()
-        proc.join(STOP_GRACE)
-        if proc.is_alive() or proc.exitcode != 0 or ok is not True:
+        child.close()
+        send_packet(parent, {"kind": "start"}, deadline)
+        if phase == "test":
+            msg = recv_packet(parent, deadline)
+            if set(msg) != {"kind", "identity"} or msg["kind"] != "ready":
+                raise SafetyError("Mutation backend handshake failed")
+            identities["mutation"] = validate_backend_identity(msg["identity"], tag)
+            # Safe operational identifier, useful for independent inspection.
+            print("Mutation backend PID/start:", *identities["mutation"][:2], flush=True)
+            send_packet(parent, {"kind": "mutate"}, deadline)
+        msg = recv_packet(parent, deadline)
+        if set(msg) != {"kind", "value"} or msg["kind"] != "result":
             raise SafetyError(f"{phase} phase failed or cleanup unverified")
-        return value
+        proc.join(min(STOP_GRACE, remaining(deadline)))
+        if proc.is_alive() or proc.exitcode != 0:
+            raise SafetyError(f"{phase} phase failed or cleanup unverified")
+        return freeze(msg["value"])
+    except (OSError, ValueError) as exc:
+        raise SafetyError(f"{phase} worker communication failed or timed out") from None
     finally:
+        # Close control first: a partially launched child waiting for START
+        # cannot connect, and a child awaiting MUTATE cannot enter BEGIN.
+        # Defer INT/TERM in this thread during the bounded cleanup sequence.
+        # The old mask is restored afterward; hard kill/host loss is still
+        # outside the guarantee. The worker never inherits this cleanup mask.
+        old_mask = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGINT, signal.SIGTERM})
         try:
-            if started:
-                stop_worker(proc)
+            parent.close()
+            child.close()
+            # pid may exist when start raises/interruption occurs before started=True.
+            if started or proc.pid is not None:
+                try:
+                    stop_worker(proc)
+                finally:
+                    if not proc.is_alive():
+                        proc.close()
         finally:
-            recv.close()
-            send.close()
-            if started and not proc.is_alive():
-                proc.close()
+            signal.pthread_sigmask(signal.SIG_SETMASK, old_mask)
 
 
 def execute_dev(sql_body: str, expected_rpc_fingerprint: str) -> int:
-    tag = "hg-authz82-" + uuid.uuid4().hex
+    tag = "hg-authz84-" + uuid.uuid4().hex
     print("Review session tag:", tag, flush=True)
-    # Before and after use separate connection processes. Do not send the
-    # authorization body to either independent verifier process.
+    identities = {}
     if not re.fullmatch(r"[0-9a-f]{64}", expected_rpc_fingerprint):
         raise SafetyError("Separately reviewed RPC fingerprint required")
-    before = supervise_phase("before", None, tag)
+    before = supervise_phase("before", None, tag, identities=identities)
     if before[1][6] != expected_rpc_fingerprint:
         raise SafetyError("Installed RPC differs from separately reviewed fingerprint")
     failed = False
     result = None
     try:
-        result = supervise_phase("test", sql_body, tag, before)
+        result = supervise_phase("test", sql_body, tag, before, identities=identities)
     except BaseException:
         failed = True
     try:
-        after = supervise_phase("after", None, tag)
+        after = supervise_phase("after", None, tag, identities=identities)
     except BaseException:
         raise SafetyError("Independent post-run verification failed; inspect DEV") from None
     if before != after:
         raise SafetyError("Independent post-run data or privilege state differs")
-    if failed or result != EXPECTED_TESTS:
+    if failed or result != EXPECTED_TESTS or "mutation" not in identities:
         raise SafetyError("Test/cleanup failed; independent snapshot matches, inspect DEV") from None
     return EXPECTED_TESTS
 
