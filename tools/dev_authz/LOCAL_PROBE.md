@@ -202,3 +202,22 @@ the newly changed shell/build selection. A later separately approved
 local execution must revalidate compatibility of the hardened preflight
 and build invocation. No authorization SQL, Supabase access, grants,
 administrative writes or production changes are authorized.
+
+## Step 50d.86 — expanded regression acceptance criteria (not executed)
+
+The previously recorded five-scenario passes apply to earlier commits only.
+At the new reviewed head, the isolated probe also requires coherent snapshot
+and same-count drift, dummy fingerprint and denial, read-only rejection,
+retagged PID/start verification, supervised success and the exact verified
+division-by-zero failure, actual transaction-entry drift (no body submission,
+acknowledged rollback, independent restoration), and a connected watchdog
+timeout with a confirmed uncommitted synthetic write. The watchdog worker
+is deliberately reaped; an independent fresh read-only check must find its
+backend absent and the original row/privilege fingerprint unchanged. No
+explicit rollback acknowledgement is expected from a force-killed worker.
+The 8-second backend observation window is bounded by the existing server
+and outer phase timeouts; query failures are not retried. The final named
+Docker resource absence check and independent before/after inventory still
+apply, including preservation of unrelated resources and expected base
+image/build-cache retention. Only the approved, trusted local Docker
+environment may be used, and only after separate execution approval.

@@ -210,3 +210,57 @@ Git blob `cd50eab19d42916991d23a4d03fe0d934988ea05` and SHA-256
 `e9bb20ac49221123c344321bf2634936ac9135b93ed023b1e4b866ec717921f6`.
 No runner invocation with the real artifact was necessary for this
 static comparison.
+
+## Step 50d.86 — precise negative evidence and connected watchdog preparation
+
+Review only. Addresses the four Step 50d.85 findings; the revised probe has
+not been run. The PR #52 SQL artifact, hashes, runtime lock, Dockerfile,
+network-none isolation, builder selection and DEV execution gates are unchanged.
+
+- **F-85-01:** a fixed allowlist distinguishes a verified negative test
+  (`body_division_by_zero`, `summary_failed`, `summary_missing`,
+  `summary_duplicate`, `transaction_entry_drift`) from any other failure.
+  Recognition of SQLSTATE 22012 is confined to the test body/result stage;
+  the worker must observe the aborted transaction (or open transaction for
+  assertion failures), explicit ROLLBACK acknowledgement, IDLE, unchanged
+  baseline and closed connection. The worker sends only the category, not
+  driver text, credentials, rows or fingerprints. The supervisor accepts it
+  only after the mutation handshake and clean worker exit. All such results
+  are still failures in DEV mode; the synthetic tests require the exact
+  expected category and independent contents/backend verification.
+- **F-85-02:** replace the artificial boundary mismatch with a local-only
+  committed same-count update made on an independent connection after the
+  initial baseline and before BEGIN. The actual transaction snapshot must
+  match the independently changed state and differ from the original. A
+  test-only connection trace must show zero body submissions, acknowledged
+  ROLLBACK, IDLE and closure. The independent change must remain visible
+  after rollback (the runner rejects the mismatched post-baseline); restore
+  the known fixture row separately and verify the original full fingerprint.
+- **F-85-03:** prepare a local-only watchdog case using the normal
+  START/READY/MUTATE gates, real transaction-entry snapshot and an
+  uncommitted insert into the unrelated synthetic table. A private second
+  socketpair carries a fixed marker only after INTRANS and the inserted row
+  are observed in the worker's own transaction. The worker then deliberately
+  stalls and ignores soft signals; the fixture parent uses a 12-second
+  deadline and existing interrupt/terminate/kill escalation. Success of
+  this *negative fixture* requires the distinct watchdog timeout, marker,
+  retained backend identity, reaped worker, independent backend absence
+  and matching contents/privilege snapshot. No ROLLBACK acknowledgement is
+  claimed after forceful termination. The live watchdog limits are unchanged.
+- **F-85-04:** preflight still rejects a present backend immediately. After
+  the test, the read-only verifier accepts a fresh zero count within an
+  8-second observation window, polling at most every 250 ms when presence
+  is observed. Every query must start/end IDLE; malformed results, errors,
+  or a late observation fail closed. Server statement and overall worker
+  deadlines separately bound a stalled query; the observation window is not
+  a promise that a blocked query returns within eight seconds. There is no
+  database termination command or automatic mutation retry.
+
+Offline validation: 93 runner/worker/metadata tests (including harmless
+private-IPC spawned workers) plus 11 builder-parser fixtures, **104 total**;
+Bash syntax parsing and five Python compilations. No Docker build, container
+start, probe execution, authorization SQL execution, driver installation,
+Supabase connection, EXECUTE grant, administrative write activation, or
+production modification. The new real database cases and image runtime
+require separate approval and local evidence; no hard-kill rollback ACK or
+guarantee of nontransactional side-effect rollback is implied.

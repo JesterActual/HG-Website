@@ -416,7 +416,8 @@ class HardeningTests(unittest.TestCase):
         self.assertEqual(phase.call_count,1)
 
     def test_independent_postcheck_on_test_failure(self):
-        for error in (mod.SafetyError("timeout"), KeyboardInterrupt()):
+        for error in (mod.SafetyError("timeout"), KeyboardInterrupt(),
+                      mod.VerifiedSessionFailure("body_division_by_zero"), mod.WorkerTimeout("timed out")):
             with self.subTest(error=error), patch.object(mod,"supervise_phase",
                 side_effect=[self.reviewed_snapshot(),error,self.reviewed_snapshot()]) as phase:
                 with self.assertRaisesRegex(mod.SafetyError,"Test/cleanup failed"):
@@ -444,14 +445,14 @@ class HardeningTests(unittest.TestCase):
                 execute.assert_not_called()
 
     def test_independent_verifier_rejects_active_backend(self):
-        conn=SimpleNamespace(closed=False)
+        conn=SimpleNamespace(closed=False,info=SimpleNamespace(transaction_status=0))
         conn.execute=lambda *args:SimpleNamespace(fetchone=lambda:(1,))
         def close():
             conn.closed=True
         conn.close=close
         with patch.object(mod,"connect_dev",return_value=conn), self.assertRaisesRegex(
                 mod.SafetyError,"Mutation backend still present"):
-            mod.phase_work("after",None,"tag",None)
+            mod.phase_work("before",None,"tag",None)
         self.assertTrue(conn.closed)
 
     @staticmethod
@@ -732,6 +733,162 @@ class HardeningTests(unittest.TestCase):
         verify.assert_not_called()
 
 
+class VerifiedFailureTests(unittest.TestCase):
+    class SimulatedDivisionError(RuntimeError):
+        sqlstate = "22012"
+
+    def division_connection(self, state=3, **options):
+        conn = FakeConnection(**options)
+        original = conn.execute
+        def execute(sql, **kwargs):
+            if sql == "TEST BODY":
+                conn.calls.append(sql)
+                conn.info.transaction_status = state
+                raise self.SimulatedDivisionError("secret simulated driver detail")
+            return original(sql, **kwargs)
+        conn.execute = execute
+        return conn
+
+    def test_verified_division_requires_rollback_and_closure(self):
+        conn = self.division_connection()
+        with self.assertRaises(mod.VerifiedSessionFailure) as failure:
+            mod.run_session(conn, "TEST BODY")
+        self.assertEqual(failure.exception.code, "body_division_by_zero")
+        self.assertNotIn("secret", str(failure.exception))
+        self.assertEqual(conn.calls.count("ROLLBACK"), 1)
+        self.assertEqual(conn.info.transaction_status, 0)
+        self.assertTrue(conn.closed)
+
+    def test_unrelated_body_error_not_verified(self):
+        conn = FakeConnection(fail_on_body=True)
+        with self.assertRaises(mod.SafetyError) as failure:
+            mod.run_session(conn, "TEST BODY")
+        self.assertNotIsInstance(failure.exception, mod.VerifiedSessionFailure)
+
+    def test_division_without_aborted_transaction_not_verified(self):
+        conn = self.division_connection(state=0)
+        with self.assertRaises(mod.SafetyError) as failure:
+            mod.run_session(conn, "TEST BODY")
+        self.assertNotIsInstance(failure.exception, mod.VerifiedSessionFailure)
+
+    def test_division_from_preflight_not_verified(self):
+        conn = FakeConnection()
+        def fail(_):
+            raise self.SimulatedDivisionError("unrelated")
+        with self.assertRaises(mod.SafetyError) as failure:
+            mod.run_session(conn, "TEST BODY", baseline_reader=fail)
+        self.assertNotIsInstance(failure.exception, mod.VerifiedSessionFailure)
+        self.assertNotIn("BEGIN", conn.calls)
+
+    def test_cleanup_or_content_uncertainty_revokes_verified_failure(self):
+        for conn in (self.division_connection(fail_on_rollback=True),
+                     self.division_connection(altered_baseline=True), self.division_connection()):
+            if not conn.fail_on_rollback and not conn.altered_baseline:
+                conn.close = lambda: None
+            with self.subTest(conn=conn), self.assertRaises(mod.SafetyError) as failure:
+                mod.run_session(conn, "TEST BODY")
+            self.assertNotIsInstance(failure.exception, mod.VerifiedSessionFailure)
+
+    def test_summary_failure_categories_are_distinct(self):
+        cases = [([ResultSet(SUMMARY_COLUMNS, [(29,28,1)])], "summary_failed"),
+                 ([ResultSet(("other",), [(1,)])], "summary_missing"),
+                 ([ResultSet(SUMMARY_COLUMNS, [(29,29,0)])] * 2, "summary_duplicate")]
+        for sets, code in cases:
+            conn = MultiResultConnection(sets)
+            with self.subTest(code=code), self.assertRaises(mod.VerifiedSessionFailure) as failure:
+                mod.run_session(conn, "TEST BODY")
+            self.assertEqual(failure.exception.code, code)
+            self.assertTrue(conn.closed)
+
+    def test_boundary_failure_withheld_and_acknowledged(self):
+        conn = FakeConnection()
+        with self.assertRaises(mod.VerifiedSessionFailure) as failure:
+            mod.run_session(conn, "TEST BODY", transaction_reader=lambda c: (99,)*7)
+        self.assertEqual(failure.exception.code, "transaction_entry_drift")
+        self.assertNotIn("TEST BODY", conn.calls)
+        self.assertIn("ROLLBACK", conn.calls)
+        self.assertTrue(conn.closed)
+
+    def test_unallowlisted_failure_code_rejected(self):
+        with self.assertRaises(mod.SafetyError):
+            mod.VerifiedSessionFailure("unreviewed raw diagnostic")
+
+    def test_generic_worker_failure_has_no_verified_category(self):
+        channel = unittest.mock.MagicMock()
+        with patch.object(mod, "recv_packet", return_value={"kind":"start"}), patch.object(
+                mod, "send_packet") as send:
+            mod.phase_worker(channel, "test", "TEST BODY", "tag", None, None,
+                work=unittest.mock.Mock(side_effect=mod.SafetyError("secret detail")))
+        self.assertEqual(send.call_args.args[1], {"kind":"failure"})
+
+    def test_parent_rejects_malformed_or_unallowlisted_failure_packets(self):
+        for msg in ({"kind":"failure","verified_code":"unknown"},
+                    {"kind":"failure","verified_code":["summary_failed"]},
+                    {"kind":"failure","verified_code":"summary_failed","raw":"detail"}):
+            ctx = unittest.mock.MagicMock()
+            ctx.Process.return_value.is_alive.return_value = False
+            with self.subTest(msg=msg), patch.object(mod.multiprocessing,"get_context",return_value=ctx), patch.object(
+                    mod.socket,"socketpair",return_value=(unittest.mock.MagicMock(),unittest.mock.MagicMock())), patch.object(
+                    mod,"send_packet"), patch.object(mod,"recv_packet", side_effect=[
+                    {"kind":"ready","identity":[42,"2026-12-25T12:00:00+00:00","tag"]},msg]):
+                with self.assertRaises(mod.SafetyError) as failure:
+                    mod.supervise_phase("test", "TEST BODY", "tag", identities={})
+                self.assertNotIsInstance(failure.exception, mod.VerifiedSessionFailure)
+
+
+class BackendPollingTests(unittest.TestCase):
+    identity = (42, "2026-12-25T12:00:00+00:00", "tag")
+
+    def connection(self, rows):
+        conn = SimpleNamespace(info=SimpleNamespace(transaction_status=0))
+        conn.execute = unittest.mock.Mock(side_effect=[SimpleNamespace(fetchone=lambda r=r:r) for r in rows])
+        return conn
+
+    def test_positive_then_absent_uses_fresh_queries(self):
+        conn = self.connection([(1,), (1,), (0,)])
+        with patch.object(mod.time, "sleep") as wait:
+            mod.check_backend_absence(conn, "tag", self.identity, wait_for_exit=True)
+        self.assertEqual(conn.execute.call_count, 3)
+        self.assertEqual(wait.call_count, 2)
+        for call in conn.execute.call_args_list:
+            self.assertEqual(call.args, (mod.ACTIVE_TEST_SQL, ("tag",42,self.identity[1])))
+
+    def test_persistent_backend_expires_without_retry_after_deadline(self):
+        conn = self.connection([(1,), (1,)])
+        clock = [0.0]
+        def sleep(seconds):
+            clock[0] += seconds
+        with patch.object(mod,"BACKEND_EXIT_WAIT",0.5), patch.object(mod.time,"monotonic",side_effect=lambda:clock[0]), patch.object(mod.time,"sleep",side_effect=sleep):
+            with self.assertRaisesRegex(mod.SafetyError,"deadline exceeded"):
+                mod.check_backend_absence(conn,"tag",self.identity,wait_for_exit=True)
+        self.assertEqual(conn.execute.call_count,2)
+
+    def test_late_zero_does_not_certify_absence(self):
+        conn = self.connection([(0,)])
+        with patch.object(mod.time,"monotonic",side_effect=[0,0,mod.BACKEND_EXIT_WAIT+1]):
+            with self.assertRaisesRegex(mod.SafetyError,"deadline exceeded"):
+                mod.check_backend_absence(conn,"tag",self.identity,wait_for_exit=True)
+
+    def test_malformed_observation_and_query_error_never_retry(self):
+        for row in (None, (False,), (-1,), (1,2)):
+            conn = self.connection([row])
+            with self.subTest(row=row), self.assertRaisesRegex(mod.SafetyError,"Invalid backend absence"):
+                mod.check_backend_absence(conn,"tag",self.identity,wait_for_exit=True)
+            self.assertEqual(conn.execute.call_count,1)
+        conn = self.connection([])
+        conn.execute.side_effect = RuntimeError("simulated query failure")
+        with self.assertRaises(RuntimeError):
+            mod.check_backend_absence(conn,"tag",self.identity,wait_for_exit=True)
+        self.assertEqual(conn.execute.call_count,1)
+
+    def test_nonidle_observation_is_not_retried(self):
+        conn = self.connection([(1,)])
+        conn.info.transaction_status = 2
+        with self.assertRaisesRegex(mod.SafetyError,"transaction state"):
+            mod.check_backend_absence(conn,"tag",self.identity,wait_for_exit=True)
+        conn.execute.assert_not_called()
+
+
 # Pure IPC/process tests. These entry points never import Psycopg or connect
 # to any database; only private AF_UNIX socketpairs and synthetic messages.
 def no_database_phase(phase, body, tag, expected, *, identity, authorize):
@@ -743,6 +900,13 @@ def no_database_phase(phase, body, tag, expected, *, identity, authorize):
 
 def no_database_worker(channel, phase, body, tag, expected, identity):
     mod.phase_worker(channel,phase,body,tag,expected,identity,work=no_database_phase)
+
+
+def no_database_verified_failure_worker(channel, phase, body, tag, expected, identity):
+    def work(kind, body, tag, baseline, *, identity, authorize):
+        authorize((42,"2026-12-25T12:00:00+00:00",tag))
+        return mod.run_session(FakeConnection(failed_count=True), "TEST BODY")
+    mod.phase_worker(channel,phase,body,tag,expected,identity,work=work)
 
 
 def stalled_no_database_worker(channel, phase, body, tag, expected, identity):
@@ -758,6 +922,16 @@ def stalled_no_database_worker(channel, phase, body, tag, expected, identity):
 
 
 class ProcessProtocolTests(unittest.TestCase):
+    def test_real_spawn_verified_failure_category_and_reaping_no_database(self):
+        children = {p.pid for p in mod.multiprocessing.active_children()}
+        ids = {}
+        with self.assertRaises(mod.VerifiedSessionFailure) as failure:
+            mod.supervise_phase("test","not SQL","ipc-tag",identities=ids,
+                worker_entry=no_database_verified_failure_worker)
+        self.assertEqual(failure.exception.code,"summary_failed")
+        self.assertIn("mutation",ids)
+        self.assertEqual({p.pid for p in mod.multiprocessing.active_children()},children)
+
     def test_real_spawn_start_identity_mutate_result_no_database(self):
         identities={}
         before=mod.supervise_phase("before",None,"ipc-tag",identities=identities,

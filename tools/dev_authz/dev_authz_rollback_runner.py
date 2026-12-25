@@ -25,6 +25,27 @@ class SafetyError(RuntimeError):
     pass
 
 
+# Only these fixed categories may cross the control channel. They describe
+# a failed test with acknowledged ROLLBACK, IDLE, matching pre/post baseline,
+# and confirmed closure, not authorization success or a successful DEV run.
+VERIFIED_FAILURE_CODES = frozenset({
+    "body_division_by_zero", "summary_failed", "summary_missing",
+    "summary_duplicate", "transaction_entry_drift",
+})
+
+
+class VerifiedSessionFailure(SafetyError):
+    def __init__(self, code):
+        if not isinstance(code, str) or code not in VERIFIED_FAILURE_CODES:
+            raise SafetyError("Invalid verified failure category")
+        self.code = code
+        super().__init__("Test failure; rollback confirmed and counts unchanged")
+
+
+class WorkerTimeout(SafetyError):
+    pass
+
+
 PROJECT_REF = "msyfebqblforuvohwxpr"
 DIRECT_HOST = f"db.{PROJECT_REF}.supabase.co"
 SQL_FILENAME = "step-50d62-authz-rollback-tests.sql"
@@ -44,6 +65,8 @@ SESSION_OPTIONS = ("-c statement_timeout=35000 -c lock_timeout=3000 "
 PHASE_TIMEOUTS = {"before": 50, "test": 180, "after": 50}
 STOP_GRACE = 5
 HANDSHAKE_TIMEOUT = 10
+BACKEND_EXIT_WAIT = 8.0
+BACKEND_POLL_INTERVAL = 0.25
 MAX_PACKET = 8192
 RPC_SIGNATURE = "public.hg_admin_change_authorization(uuid,text,text,text,text,bigint,text)"
 INTEGRITY_TABLES = (
@@ -243,6 +266,8 @@ def run_session(conn, sql_body: str, *, baseline_reader=count_baseline,
     main_problem = None
     baseline_problem = None
     before = after = summary = None
+    failure_code = None
+    body_started = False
     try:
         require_state(conn, 0)
         before = baseline_reader(conn)
@@ -255,24 +280,42 @@ def run_session(conn, sql_body: str, *, baseline_reader=count_baseline,
         if transaction_reader is not None:
             # Recheck inside the same transaction/snapshot used for the test.
             if transaction_reader(conn) != before:
+                failure_code = "transaction_entry_drift"
                 raise SafetyError("Integrity or RPC fingerprint drift at transaction entry")
             require_state(conn, 2)
+        body_started = True
         cur = conn.execute(sql_body, prepare=False)
         while True:
             if cur.description:
                 labels = tuple(col.name for col in cur.description)
                 rows = cur.fetchall()
                 if labels == ("test_count", "passed", "failed"):
-                    if summary is not None or len(rows) != 1:
+                    if summary is not None:
+                        failure_code = "summary_duplicate"
+                        raise SafetyError("Unexpected test summary")
+                    if len(rows) != 1:
                         raise SafetyError("Unexpected test summary")
                     summary = tuple(rows[0])
             if not cur.nextset():
                 break
         require_state(conn, 2)
         if summary != (EXPECTED_TESTS, EXPECTED_TESTS, 0):
+            failure_code = "summary_missing" if summary is None else "summary_failed"
             raise SafetyError("Test failures or missing summary")
     except BaseException as exc:
         main_problem = exc
+        # Restrict SQLSTATE recognition to the body/result-draining stage and
+        # only the known synthetic arithmetic error. No raw driver message.
+        if body_started and failure_code is None and getattr(exc, "sqlstate", None) == "22012":
+            failure_code = "body_division_by_zero"
+        if failure_code is not None:
+            # Explicitly observe the transaction still open (or aborted after
+            # the SQL error) before cleanup. A no-op ROLLBACK on an already
+            # ended transaction is not verified negative-test evidence.
+            try:
+                require_state(conn, 3 if failure_code == "body_division_by_zero" else 2)
+            except BaseException:
+                failure_code = None
     finally:
         if attempted_begin:
             try:
@@ -306,6 +349,8 @@ def run_session(conn, sql_body: str, *, baseline_reader=count_baseline,
     if baseline_problem is not None or before != after:
         raise SafetyError("Baseline data differs after rollback") from baseline_problem
     if main_problem is not None:
+        if failure_code is not None:
+            raise VerifiedSessionFailure(failure_code) from main_problem
         raise SafetyError("Test failure; rollback confirmed and counts unchanged") from main_problem
     return EXPECTED_TESTS
 
@@ -412,11 +457,28 @@ def read_backend_identity(conn, tag):
     return validate_backend_identity((pid, started.isoformat(), app), tag)
 
 
-def check_backend_absence(conn, tag, identity):
+def check_backend_absence(conn, tag, identity, *, wait_for_exit=False):
     pid, started, _ = validate_backend_identity(identity, tag) if identity is not None else (None, None, tag)
-    if tuple(conn.execute(ACTIVE_TEST_SQL, (tag, pid, started)).fetchone()) != (0,):
-        raise SafetyError("Mutation backend still present; inspect DEV independently")
-    require_state(conn, 0)
+    deadline = time.monotonic() + BACKEND_EXIT_WAIT
+    while True:
+        if wait_for_exit and time.monotonic() >= deadline:
+            raise SafetyError("Mutation backend still present or absence deadline exceeded; inspect DEV independently")
+        # Autocommit/IDLE checks mean each observation is a fresh statement,
+        # not a repeated read of cached activity in an open transaction.
+        require_state(conn, 0)
+        row = conn.execute(ACTIVE_TEST_SQL, (tag, pid, started)).fetchone()
+        require_state(conn, 0)
+        if (not isinstance(row, (tuple, list)) or len(row) != 1
+                or type(row[0]) is not int or row[0] < 0):
+            raise SafetyError("Invalid backend absence observation")
+        now = time.monotonic()
+        if row[0] == 0 and (not wait_for_exit or now <= deadline):
+            return
+        if not wait_for_exit or now >= deadline:
+            raise SafetyError("Mutation backend still present or absence deadline exceeded; inspect DEV independently")
+        # Retry only a valid, positive presence observation; query errors or
+        # malformed observations propagate immediately. No backend termination.
+        time.sleep(min(BACKEND_POLL_INTERVAL, deadline - now))
 
 
 def phase_work(phase, sql_body, tag, expected, *, identity=None, authorize=None,
@@ -438,7 +500,7 @@ def phase_work(phase, sql_body, tag, expected, *, identity=None, authorize=None,
             authorize(read_backend_identity(conn, tag))
             return run_session(conn, sql_body, baseline_reader=snapshot_reader,
                                expected_baseline=expected, transaction_reader=transaction_reader)
-        check_backend_absence(conn, tag, identity)
+        check_backend_absence(conn, tag, identity, wait_for_exit=phase == "after")
         return snapshot_reader(conn)
     finally:
         if conn.closed is not True:
@@ -454,7 +516,7 @@ def freeze(value):
 def remaining(deadline):
     seconds = deadline - time.monotonic()
     if seconds <= 0:
-        raise SafetyError("Worker phase timed out")
+        raise WorkerTimeout("Worker phase timed out")
     return seconds
 
 
@@ -496,6 +558,16 @@ def phase_worker(channel, phase, sql_body, tag, expected, identity, *, work=phas
         value = work(phase, sql_body, tag, expected, identity=identity, authorize=authorize)
         send_packet(channel, {"kind": "result", "value": value},
                     time.monotonic() + HANDSHAKE_TIMEOUT)
+    except VerifiedSessionFailure as exc:
+        try:
+            # Only report a verified failure on the mutation phase. The code
+            # is allowlisted; exception text and DB diagnostics never cross.
+            failure = {"kind": "failure"}
+            if phase == "test" and exc.code in VERIFIED_FAILURE_CODES:
+                failure["verified_code"] = exc.code
+            send_packet(channel, failure, time.monotonic() + 1)
+        except BaseException:
+            pass
     except BaseException:
         # No DSN, driver diagnostics, raw records or fingerprints in logs.
         try:
@@ -549,14 +621,22 @@ def supervise_phase(phase, sql_body, tag, expected=None, *, identities=None,
             print("Mutation backend PID/start:", *identities["mutation"][:2], flush=True)
             send_packet(parent, {"kind": "mutate"}, deadline)
         msg = recv_packet(parent, deadline)
-        if set(msg) != {"kind", "value"} or msg["kind"] != "result":
+        verified_failure = (phase == "test" and set(msg) == {"kind", "verified_code"}
+                            and msg["kind"] == "failure"
+                            and isinstance(msg["verified_code"], str)
+                            and msg["verified_code"] in VERIFIED_FAILURE_CODES)
+        if not verified_failure and (set(msg) != {"kind", "value"} or msg["kind"] != "result"):
             raise SafetyError(f"{phase} phase failed or cleanup unverified")
         proc.join(min(STOP_GRACE, remaining(deadline)))
         if proc.is_alive() or proc.exitcode != 0:
             raise SafetyError(f"{phase} phase failed or cleanup unverified")
+        if verified_failure:
+            raise VerifiedSessionFailure(msg["verified_code"])
         return freeze(msg["value"])
+    except TimeoutError:
+        raise WorkerTimeout(f"{phase} worker communication timed out") from None
     except (OSError, ValueError) as exc:
-        raise SafetyError(f"{phase} worker communication failed or timed out") from None
+        raise SafetyError(f"{phase} worker communication failed") from None
     finally:
         # Close control first: a partially launched child waiting for START
         # cannot connect, and a child awaiting MUTATE cannot enter BEGIN.
