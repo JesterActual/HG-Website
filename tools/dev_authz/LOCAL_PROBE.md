@@ -1,4 +1,4 @@
-# Steps 50d.75–50d.77 — disposable PostgreSQL driver probe
+# Steps 50d.75–50d.78 — disposable PostgreSQL driver probe
 
 Review only. No automatic integration execution. Each future execution requires separate approval.
 
@@ -145,7 +145,7 @@ Review scope is the exact tested commit and its unchanged rollback runner.
   execution. CI compiles the pre-existing runner and its tests, not the
   new probe/shell script; the latter had separate static checks.
 
-Operational conditions and limitations: before each separately approved run,
+Step 50d.77 operational conditions and limitations (historical): before each separately approved run,
 verify the exact checkout, trusted local daemon and selected local builder,
 and reject DOCKER_HOST, DOCKER_CONTEXT and BUILDX_BUILDER overrides; use a
 credential-free temporary CLI config if the public registry credential helper
@@ -162,3 +162,43 @@ No executable files were changed by Step 50d.77; no authorization SQL was
 executed, no Supabase connections made, no EXECUTE grants or administrative
 writes enabled, and no production changes made. PR #52 and PR #57 remain
 draft and unmerged pending separate approval.
+
+## Step 50d.78 — local builder enforcement and offline CI hardening
+
+Before image acquisition or resource creation, the manual harness now rejects
+nonempty DOCKER_HOST, DOCKER_CONTEXT, BUILDX_BUILDER, BUILDX_CONFIG, BUILDKIT_HOST
+and DOCKER_BUILDKIT overrides. It checks that the selected context is default
+and that the inspected endpoint is an existing local absolute Unix socket.
+With that context explicitly selected it inspects only the named default
+builder (no bootstrap or enumeration of other builders). Inspection failure,
+unrecognized output, duplicate identifying fields, non-default or non-running
+nodes, multiple nodes, non-Docker drivers, or an endpoint other than the
+verified context/socket block execution. The pure metadata parser reads
+inspection text only. The actual build explicitly uses
+`docker --context default buildx build --builder default --load`; all
+container, volume, image and cleanup operations explicitly use the default
+context. Image digests, wheel hashes, synthetic SQL, rollback runner and
+client probe remain unchanged.
+
+Docker's [builder documentation](https://docs.docker.com/build/builders/) and
+[Docker driver documentation](https://docs.docker.com/build/builders/drivers/docker/)
+describe the default Engine-backed builder. The
+[inspection command](https://docs.docker.com/reference/cli/docker/buildx/inspect/)
+returns human-readable metadata; unknown layouts deliberately fail closed.
+The probe still assumes a trusted workstation/daemon/CLI/config and cannot
+attest that a Unix socket is not a proxy. Operator preflight and independent
+cleanup inventory remain required. DOCKER_CONFIG may point to a separate,
+trusted credential-free configuration for public registry downloads; do not
+use an untrusted config or change the context during execution.
+
+Offline CI now parses the Bash harness with bash -n, compiles the Python
+probe, verifier and rollback runner/tests without importing the probe, and
+runs pure text-fixture tests for the builder verifier alongside the existing
+24 fake-connection tests. There are no Docker, network or database calls
+in the verifier tests and no integration harness execution in CI.
+
+The prior 5/5 runtime results apply to the exact Step 50d.76 commit, not
+the newly changed shell/build selection. A later separately approved
+local execution must revalidate compatibility of the hardened preflight
+and build invocation. No authorization SQL, Supabase access, grants,
+administrative writes or production changes are authorized.
