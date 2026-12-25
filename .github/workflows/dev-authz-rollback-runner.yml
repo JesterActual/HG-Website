@@ -20,8 +20,19 @@ jobs:
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@v4
-      - name: Validate Python syntax
-        run: python3 -m py_compile tools/dev_authz/dev_authz_rollback_runner.py tools/dev_authz/test_dev_authz_rollback_runner.py
+      - name: Validate probe Bash syntax (parse only)
+        run: bash -n tools/dev_authz/run_local_postgres_probe.sh
+      - name: Validate Python syntax (compile only)
+        run: >-
+          python3 -m py_compile
+          tools/dev_authz/dev_authz_rollback_runner.py
+          tools/dev_authz/test_dev_authz_rollback_runner.py
+          tools/dev_authz/local_postgres_probe.py
+          tools/dev_authz/verify_local_builder.py
+          tools/dev_authz/test_verify_local_builder.py
+      - name: Validate local builder metadata parser (text fixtures only)
+        working-directory: tools/dev_authz
+        run: python3 -m unittest -v test_verify_local_builder.py
       - name: Run offline simulated connection tests (no database access)
         working-directory: tools/dev_authz
         env:
