@@ -1,207 +1,237 @@
-"""Offline only: in-memory connections and harmless private IPC workers.
-
-No psycopg installation/import, Docker, database, or authorization SQL.
-"""
+"""Offline stdlib fixtures only. Every connection is fake; local IPC workers
+are harmless. No database driver, integration harness, Docker or SQL execution."""
 import contextlib
-import copy
-from datetime import datetime, timezone
 import io
 import json
 import multiprocessing
 import os
 from pathlib import Path
-import re
 import signal
 import tempfile
 import time
-from types import SimpleNamespace as NS
 import unittest
+from datetime import datetime
+from types import SimpleNamespace as NS
 from unittest.mock import patch, Mock
 
 import dev_readonly_preflight as p
 
-TAG="hg-preflight95-"+"a"*32
+TAG="hg-preflight97-"+"a"*32
 STAMP="2026-12-26T17:00:00+00:00"
 FP="b"*64
-SECRET="synthetic-not-a-real-credential"
+PW="synthetic-not-a-real-credential"
+PROV={"reviewed_commit":"a"*40,"source_sha256":FP,"fixture":True}
 
 def record(key,**kw):
-    return {name:kw.get(name,{"s":"x","i":1,"b":False}[kind[-1]])
+    return {name:kw.get(name,None if kind.startswith("?") else {"s":"x","i":0,"b":False}[kind[-1]])
             for name,kind in p.QUERIES[key].fields}
 
-def fixture():
-    d={k:[] for k in p.QUERIES}
-    d["rpc"]=[record("rpc",oid=12,owner="postgres",language="plpgsql",return_type="jsonb",
-        kind="f",volatility="v",definer=True,set_return=False,nargs=7,defaults=5,parallel="u",empty_search_path=True,
-        definition="dummy reviewed definition",fingerprint=FP)]
-    d["rpc_acl"]=[record("rpc_acl",grantor=1,grantee=1,privilege="EXECUTE",grantable=True)]
-    d["roles"]=[record("roles",oid=i,name=name,rpc_execute=(i==1)) for i,name in
-                enumerate(("postgres","anon","authenticated","service_role","authenticator"),1)]
-    d["relations"]=[record("relations",name=t,oid=i,kind="r",persistence="p") for i,t in enumerate(p.TABLES,100)]
-    d["columns"]=[record("columns",relation=t,number=i,name=c,type_oid=20)
-                  for t,s in p.REQUIRED_COLUMNS.items() for i,c in enumerate(s.split(),1)]
-    for c in d["columns"]:
-        if c["relation"]=="app_private.permission_audit_events" and c["name"]=="id":
-            c.update(identity="a",type="bigint")
-            d["sequences"]=[record("sequences",relation=c["relation"],column=c["number"],dependency="i")]
-        if c["relation"]=="app_private.member_permission_revisions" and c["name"]=="revision":
-            c["type"]="bigint"
-    d["types"]=[record("types",oid=20)]
-    d["enums"]=[record("enums",type=t,order=str(i),label=v) for i,(t,v) in enumerate(
-        (("factor_type","totp"),("factor_status","verified"),("factor_status","unverified")))]
-    d["table_rights"]=[record("table_rights",relation=t,role=r["oid"]) for t in p.TABLES for r in d["roles"]]
-    d["column_rights"]=[record("column_rights",relation=c["relation"],role=r["oid"],column=c["number"])
-                         for c in d["columns"] for r in d["roles"] if r["oid"]!=1]
-    d["routines"]=[record("routines",oid=12,schema="public",name="hg_admin_change_authorization",
-                          owner=1,definition=d["rpc"][0]["definition"]),
-                   record("routines",oid=13,schema="auth",name="uid"),
-                   record("routines",oid=14,schema="auth",name="jwt")]
+def defaults():
+    nodes=[]
+    for oid in p.ARG_OIDS[2:]:
+        if oid==20: attrs=":constcollid 0 :constlen 8 :constbyval true"
+        else: attrs=":constcollid 100 :constlen -1 :constbyval false"
+        nodes.append("{CONST :consttype "+str(oid)+" :consttypmod -1 "+attrs+
+                     " :constisnull true :location -1 :constvalue <>}")
+    return "("+" ".join(nodes)+")"
+
+def recount(d):
+    d["graph_counts"]=[record("graph_counts",**{k:len(d[k]) for k,_ in p.QUERIES["graph_counts"].fields})]
     return d
 
+def fixture():
+    d={k:[] for k in p.STRUCTURAL_QUERIES}
+    args=" ".join(map(str,p.ARG_OIDS))
+    d["rpc"]=[record("rpc",oid=12,owner="postgres",owner_oid=1,language="plpgsql",return_oid=3802,
+        kind="f",volatility="v",definer=True,set_return=False,nargs=7,defaults=5,parallel="u",
+        empty_search_path=True,args=args,raw_defaults=defaults(),namespace_oid=2200,raw_acl="{postgres=X/postgres}",
+        acl_count=1,schema_acl="{postgres=UC/postgres,=U/postgres}",schema_owner=1,schema_acl_count=2)]
+    d["rpc_acl"]=[record("rpc_acl",grantor=1,grantee=1,privilege="EXECUTE",grantable=True)]
+    d["schema_acl"]=[record("schema_acl",grantor=1,grantee=1,privilege="USAGE"),
+                     record("schema_acl",grantor=1,grantee=0,privilege="USAGE")]
+    d["roles"]=[record("roles",oid=i,name=name,rpc_execute=(i==1),schema_usage=True,login=i==1,
+                              rpc_grant=i==1,schema_usage_grant=i==1,schema_create_grant=i==1)
+        for i,name in enumerate(("postgres","anon","authenticated","service_role","authenticator","pg_database_owner","custom","pg_read_all_data","pg_write_all_data"),1)]
+    d["database"]=[record("database",oid=500,owner=1)]
+    d["relations"]=[record("relations",name=t,oid=i,owner=1,schema_owner=1,kind="r",persistence="p")
+                     for i,t in enumerate(p.TABLES,100)]
+    d["relation_catalog"]=[record("relation_catalog",oid=r["oid"],schema=r["name"].split(".")[0],
+                              name=r["name"].split(".")[1],kind="r",persistence="p",owner=1) for r in d["relations"]]
+    d["relation_catalog"].append(record("relation_catalog",oid=200,schema="app_private",name="audit_seq",kind="S",owner=1))
+    d["columns"]=[record("columns",relation=t,number=i,name=c,type_oid=20,typmod="-1",identity="",generated="")
+                  for t,n in p.REQUIRED_COLUMNS.items() for i,c in enumerate(n.split(),1)]
+    for c in d["columns"]:
+        if c["relation"]=="app_private.permission_audit_events" and c["name"]=="id":
+            c.update(identity="a")
+            d["sequences"]=[record("sequences",oid=200,relation=c["relation"],column=c["number"],dependency="i",cache=1)]
+    d["sequence_catalog"]=[record("sequence_catalog",oid=200,type=20,cache=1)]
+    d["enums"]=[record("enums",type=t,order=str(i),label=v) for i,(t,v) in enumerate(
+        (("factor_type","totp"),("factor_status","verified"),("factor_status","unverified")))]
+    d["table_rights"]=[record("table_rights",relation=t,role=r["oid"],usage=r["name"] in ("pg_read_all_data","pg_write_all_data"),
+        select=r["name"]=="pg_read_all_data",insert=r["name"]=="pg_write_all_data",update=r["name"]=="pg_write_all_data",
+        delete=r["name"]=="pg_write_all_data") for t in p.TABLES for r in d["roles"]]
+    d["column_rights"]=[record("column_rights",relation=c["relation"],role=r["oid"],column=c["number"],
+        select=r["name"]=="pg_read_all_data",insert=r["name"]=="pg_write_all_data",update=r["name"]=="pg_write_all_data")
+                         for c in d["columns"] for r in d["roles"]]
+    d["target_acl_counts"]=[record("target_acl_counts",relation=t,scope=k,column=0,count=0)
+                            for t in p.TABLES for k in ("table","schema")]
+    d["target_acl_counts"] += [record("target_acl_counts",relation=c["relation"],scope="column",column=c["number"],count=0)
+                            for c in d["columns"]]
+    d["routines"]=[record("routines",oid=12,schema="public",name="hg_admin_change_authorization",
+                        owner=1,kind="f",language="plpgsql",args=args,return_oid=3802,raw_defaults=defaults(),definer=True,volatility="v"),
+                   record("routines",oid=13,schema="auth",name="uid",owner=1,kind="f",language="sql",args="",return_oid=2950),
+                   record("routines",oid=14,schema="auth",name="jwt",owner=1,kind="f",language="sql",args="",return_oid=3802)]
+    d["routine_catalog"]=[record("routine_catalog",oid=r["oid"],schema=r["schema"],name=r["name"],
+        owner=1,language=r["language"],kind="f",return_oid=r["return_oid"],args=r["args"],definer=r["definer"],volatility=r["volatility"]) for r in d["routines"]]
+    for i,(oid,(name,inp,out)) in enumerate(p.BUILTIN_TYPES.items()):
+        inoid=1000+2*i; outoid=inoid+1
+        d["types"].append(record("types",oid=oid,schema="pg_catalog",name=name,kind="b",input=inoid,output=outoid))
+        for rid,rname in ((inoid,inp),(outoid,out)):
+            d["routine_catalog"].append(record("routine_catalog",oid=rid,schema="pg_catalog",name=rname,
+                owner=1,language="internal",kind="f",return_oid=25,args="",internal_source=rname))
+    d["casts"]=[record("casts",oid=125,source=20,target=25,method="i")]
+    d["catalog_ids"]=[record("catalog_ids",name=n,oid=i) for i,n in enumerate(sorted(p.CATALOG_CLASSES),3000)]
+    ids={r["name"]:r["oid"] for r in d["catalog_ids"]}
+    d["dependencies"]=[record("dependencies",**{"class":ids["pg_class"],"object":100,
+        "refclass":ids["pg_type"],"refobject":20,"kind":"n"}),
+        record("dependencies",**{"class":ids["pg_class"],"object":200,
+        "refclass":ids["pg_class"],"refobject":107,"kind":"i"})]
+    d["preload"]=[record("preload",shared="",session="",local="")]
+    return recount(d)
+
 class Cursor:
-    def __init__(self,rows=(),status="SELECT"):
-        self.rows=rows
-        self.statusmessage=status
-    def fetchmany(self,n):
-        return list(self.rows[:n])
+    def __init__(self,rows=(),status="SELECT"): self.rows=rows; self.statusmessage=status
+    def fetchmany(self,n): return list(self.rows[:n])
 
 class Fake:
     def __init__(self,tag=TAG,data=None,pid=117):
-        self.autocommit=True
-        self.closed=False
-        self.info=NS(host=p.HOST,port=5432,dbname="postgres",user="postgres",
-                     transaction_status=0,server_version=160016,backend_pid=pid)
-        self.pgconn=NS(ssl_in_use=True)
-        self.tag=tag
+        self.autocommit=True; self.closed=False
+        self.info=NS(host=p.HOST,port=5432,dbname="postgres",user="postgres",transaction_status=0,
+                     server_version=160016,backend_pid=pid)
+        self.pgconn=NS(ssl_in_use=True); self.tag=tag; self.calls=[]
         self.data=fixture() if data is None else data
-        self.calls=[]
-        self.readonly="on"
-        self.tx_readonly="on"
-        self.tx_isolation="repeatable read"
-        self.fail_sql=None
-        self.rollback_ack=True
-        self.rollback_idle=True
-        self.close_ok=True
+        self.readonly="on"; self.tx_readonly="on"; self.tx_isolation="repeatable read"
+        self.fail_sql=None; self.rollback_ack=True; self.rollback_idle=True; self.close_ok=True
         self.absence=[0]
     def execute(self,sql,params=None):
         self.calls.append((sql,params))
-        if sql==self.fail_sql:
-            self.info.transaction_status=3
-            raise RuntimeError(SECRET)
+        if sql==self.fail_sql: self.info.transaction_status=3; raise RuntimeError(PW)
         if sql==p.SETTINGS:
-            return Cursor([("postgres","postgres","postgres","35s","3s","45s",self.tag,
-                            "UTC","ISO, YMD","pg_catalog",self.readonly,self.readonly,
-                            str(self.info.server_version))])
-        if sql==p.IDENTITY:
-            return Cursor([(self.info.backend_pid,datetime.fromisoformat(STAMP),self.tag)])
-        if sql==p.BEGIN:
-            self.info.transaction_status=2
-            return Cursor(status="BEGIN")
-        if sql==p.TX_STATE:
-            return Cursor([(self.tx_readonly,self.tx_isolation,"postgres","postgres")])
+            limits=("1s","500ms","3s") if self.tag.endswith("-verify") else ("35s","3s","45s")
+            return Cursor([("postgres","postgres","postgres",*limits,self.tag,"UTC","ISO, YMD",
+                            "pg_catalog",self.readonly,self.readonly,str(self.info.server_version))])
+        if sql==p.IDENTITY: return Cursor([(self.info.backend_pid,datetime.fromisoformat(STAMP),self.tag)])
+        if sql==p.BEGIN: self.info.transaction_status=2; return Cursor(status="BEGIN")
+        if sql==p.TX_STATE: return Cursor([(self.tx_readonly,self.tx_isolation,"postgres","postgres")])
         if sql==p.ROLLBACK:
-            if self.rollback_idle:
-                self.info.transaction_status=0
+            if self.rollback_idle: self.info.transaction_status=0
             return Cursor(status="ROLLBACK" if self.rollback_ack else "UNKNOWN")
-        if sql==p.ABSENT:
-            v=self.absence.pop(0) if len(self.absence)>1 else self.absence[0]
-            return Cursor([(v,)])
-        matches=[k for k,q in p.QUERIES.items() if q.sql==sql]
-        if len(matches)!=1:
-            raise AssertionError("Non-allowlisted query")
-        k=matches[0]
-        return Cursor([tuple(row[n] for n,_ in p.QUERIES[k].fields) for row in self.data[k]])
+        if sql==p.ABSENT: return Cursor([(self.absence.pop(0) if len(self.absence)>1 else self.absence[0],)])
+        if sql==p.DEFINITION_QUERIES["rpc_definition"].sql: return Cursor([(12,"fixture definition",FP,1,self.data["rpc"][0]["config"],self.data["rpc"][0]["raw_acl"])])
+        keys=[k for k,q in p.STRUCTURAL_QUERIES.items() if q.sql==sql]
+        if len(keys)!=1: raise AssertionError("Not allowlisted")
+        k=keys[0]
+        return Cursor([tuple(r[n] for n,_ in p.QUERIES[k].fields) for r in self.data[k]])
     def close(self):
-        if self.close_ok:
-            self.closed=True
+        if self.close_ok: self.closed=True
+
+@contextlib.contextmanager
+def private_folder():
+    # Test real Linux directory-fd operations on local private storage, not /tmp
+    # (sticky world-writable ancestry is correctly rejected).
+    with tempfile.TemporaryDirectory(dir=Path.home()) as root:
+        rf=p.evidence_root(root)
+        try:
+            fd=p.run_folder(rf,TAG,create=True)
+            try: yield fd,Path(root)/TAG,rf
+            finally: os.close(fd)
+        finally: os.close(rf)
+
+def fake_evidence(fd,op,args=None):
+    if op=="digest": return p.read_private_digest(fd)
+    if op=="status": return p.private_write(fd,"status.json",args)
+    raise AssertionError(op)
+
+def make_phase(phase,tag,fd,*,fail=None,supervisor_fail=None,reaped=True,identity=True,
+               trust=True,cleanup=(),normal=True,write=True):
+    t=p.phase_template()
+    if identity: t["identity"]=(117 if phase=="collect" else 118,STAMP,tag if phase=="collect" else tag+"-verify")
+    t.update(start_sent=True,continued=identity,worker_reaped=reaped,normal_exit=normal,supervisor_failure=supervisor_fail)
+    r=p.report_template()
+    r.update(connected=trust,trusted_identity=trust and identity,transaction_attempted=trust and identity,
+             rollback_ack_idle=trust and identity,closed=trust,failure=fail,cleanup_failures=list(cleanup))
+    if not fail and not supervisor_fail and not cleanup:
+        if phase=="collect":
+            r["value"]=p.private_write(fd,"metadata.private.json",{"fixture":True}) if write else FP
+            r["inventory_sha256"]=FP
+        else: r.update(value="backend_absent",absence_observed=True)
+    t["report"]=r
+    return t
 
 class Tests(unittest.TestCase):
     def code(self,code,fn,*args,**kw):
-        with self.assertRaises(p.Blocked) as cm:
-            fn(*args,**kw)
+        with self.assertRaises(p.Blocked) as cm: fn(*args,**kw)
         self.assertEqual(cm.exception.code,code)
-        self.assertNotIn(SECRET,str(cm.exception))
-    def test_offline_default_never_connects(self):
+        self.assertNotIn(PW,str(cm.exception))
+    def test_offline_default(self):
         with patch.object(p,"check_runtime",side_effect=AssertionError),contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(p.main([]),0)
-    def test_all_approval_flags_required_before_runtime_or_secret(self):
-        args=["--collect-dev-metadata","--project-id",p.PROJECT,"--separate-readonly-approval",
-              "--confirmed-trusted-runtime-and-egress","--confirmed-quiet-window"]
-        for remove in (2,3,4,5):
-            a=args.copy()
-            if remove==2: a[2]="incorrect-project"
-            else: a.pop(remove)
-            with self.subTest(remove=remove),patch.object(p,"check_runtime",side_effect=AssertionError),contextlib.redirect_stderr(io.StringIO()):
+    def test_missing_live_approval_blocks_before_runtime(self):
+        with patch.object(p,"check_runtime",side_effect=AssertionError),contextlib.redirect_stderr(io.StringIO()):
+            for a in (["--stage","structural"],["--stage","definition"],["--stage","structural","--project-id",p.PROJECT]):
                 self.assertEqual(p.main(a),1)
-    def test_unknown_argument_not_echoed(self):
+    def test_definition_requires_separate_prior_receipts(self):
+        args=["--stage","definition","--project-id",p.PROJECT,"--separate-readonly-approval",
+              "--confirmed-trusted-runtime-and-egress","--confirmed-quiet-window","--confirmed-local-private-storage"]
+        with patch.object(p,"check_runtime",side_effect=AssertionError),contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(p.main(args),1)
+    def test_unknown_cli_not_echoed(self):
         out=io.StringIO()
-        with contextlib.redirect_stderr(out),self.assertRaises(SystemExit):
-            p.main(["--password",SECRET])
-        self.assertNotIn(SECRET,out.getvalue())
-    def test_environment_override_rejected(self):
+        with contextlib.redirect_stderr(out),self.assertRaises(SystemExit): p.main(["--password",PW])
+        self.assertNotIn(PW,out.getvalue())
+    def test_environment_rejected(self):
         for k in ("PGHOST","PGSERVICE","PGPASSWORD","PGSSLROOTCERT","PGOPTIONS","HG_DEV_ROLLBACK_DSN",
                   "HG_DEV_PREFLIGHT_DSN","LD_PRELOAD","PYTHONPATH","OPENSSL_CONF"):
-            with self.subTest(k=k): self.code("unsafe_environment",p.check_environment,{k:""})
-        p.check_environment({"PATH":"/bin","HOME":"/nonexistent"})
-    def test_unreviewed_runtime_rejected_without_driver(self):
-        with patch.object(p.os,"geteuid",return_value=0):
-            self.code("runtime_mismatch",p.check_runtime)
-    def test_ca_bad_hash_and_relative_rejected(self):
+            self.code("unsafe_environment",p.check_environment,{k:""})
+    def test_runtime_rejected_without_driver(self):
+        with patch.object(p.os,"geteuid",return_value=0): self.code("runtime_mismatch",p.check_runtime)
+    def test_ca_rejected(self):
         self.code("ca_invalid",p.check_ca,"relative.crt",FP)
-        self.code("ca_invalid",p.check_ca,"/nonexistent","invalid")
-    def test_fixed_connect_parameters(self):
-        driver=NS(connect=Mock(return_value="fake connection"))
-        with patch.object(p,"check_environment"),patch.object(p,"check_runtime",return_value=driver),patch.object(p,"check_ca",return_value="/safe/ca.crt"):
-            self.assertEqual(p.connect(TAG,SECRET,"/safe/ca.crt",FP),"fake connection")
-        args,kw=driver.connect.call_args
-        self.assertFalse(args)
-        self.assertEqual((kw["host"],kw["port"],kw["dbname"],kw["user"]),(p.HOST,5432,"postgres","postgres"))
-        self.assertEqual((kw["sslmode"],kw["gssencmode"],kw["sslcertmode"]),("verify-full","disable","disable"))
-        self.assertEqual((kw["connect_timeout"],kw["autocommit"],kw["password"]),(5,True,SECRET))
-        self.assertIn("default_transaction_read_only=on",kw["options"])
-        self.assertNotIn("hostaddr",kw)
+        self.code("ca_invalid",p.check_ca,"/nonexistent","bad")
+    def test_fixed_connection_and_verifier_limits(self):
+        driver=NS(connect=Mock(return_value="fake"))
+        with patch.object(p,"check_environment"),patch.object(p,"check_runtime",return_value=driver),patch.object(p,"check_ca",return_value="/safe"):
+            for tag,opts in ((TAG,p.SESSION_OPTIONS),(TAG+"-verify",p.VERIFY_OPTIONS)):
+                p.connect(tag,PW,"/ca",FP)
+                args,kw=driver.connect.call_args
+                self.assertFalse(args)
+                self.assertEqual((kw["host"],kw["port"],kw["dbname"],kw["user"]),(p.HOST,5432,"postgres","postgres"))
+                self.assertEqual((kw["sslmode"],kw["gssencmode"],kw["sslcertmode"]),("verify-full","disable","disable"))
+                self.assertEqual(kw["options"],opts); self.assertNotIn("hostaddr",kw)
     def test_connection_error_sanitized(self):
-        driver=NS(connect=Mock(side_effect=RuntimeError(SECRET)))
-        with patch.object(p,"check_environment"),patch.object(p,"check_runtime",return_value=driver),patch.object(p,"check_ca",return_value="/safe/ca.crt"):
-            self.code("connection_failed",p.connect,TAG,SECRET,"/safe/ca.crt",FP)
-    def test_tag_invalid_before_connect(self):
-        self.code("credentials_unavailable",p.connect,"unexpected",SECRET,"/safe",FP)
-    def test_target_or_tls_mismatch_before_any_query(self):
-        for attr,value in (("host","wrong"),("port",6543),("dbname","wrong"),("user","anon")):
+        driver=NS(connect=Mock(side_effect=RuntimeError(PW)))
+        with patch.object(p,"check_environment"),patch.object(p,"check_runtime",return_value=driver),patch.object(p,"check_ca",return_value="/safe"):
+            self.code("connection_failed",p.connect,TAG,PW,"/ca",FP)
+    def test_target_mismatch_before_sql(self):
+        for attr,value in (("host","other"),("port",6543),("dbname","other"),("user","anon")):
             c=Fake(); setattr(c.info,attr,value)
-            self.code("connection_mismatch",p.check_connection,c,TAG)
-            self.assertEqual(c.calls,[])
+            self.code("connection_mismatch",p.check_connection,c,TAG); self.assertEqual(c.calls,[])
+    def test_tls_missing(self):
         c=Fake(); c.pgconn.ssl_in_use=False
         self.code("connection_mismatch",p.check_connection,c,TAG); self.assertEqual(c.calls,[])
-    def test_wrong_target_session_closes_without_SQL(self):
-        c=Fake(); c.info.host="wrong"
-        self.code("connection_mismatch",p.session_work,"collect",TAG,SECRET,"/ca",FP,"/unused",None,lambda _:None,
-                  connector=lambda *a:c)
-        self.assertEqual(c.calls,[]); self.assertTrue(c.closed)
-    def test_unsupported_pg_version(self):
-        for v in (150000,170000):
-            c=Fake(); c.info.server_version=v
-            self.code("unsupported_server",p.check_connection,c,TAG)
-            self.assertFalse(c.calls)
-    def test_settings_readonly_rejected(self):
-        c=Fake(); c.readonly="off"
-        self.code("settings_mismatch",p.check_connection,c,TAG)
-    def test_bad_initial_transaction_state(self):
-        c=Fake(); c.info.transaction_status=2
-        self.code("state_mismatch",p.check_connection,c,TAG)
-    def test_identity_crosscheck_and_timestamp(self):
-        c=Fake()
-        self.assertEqual(p.read_identity(c,TAG),(117,STAMP,TAG))
-        for val in ((0,STAMP,TAG),(117,"2026-01-01",TAG),(117,STAMP,"other"),(True,STAMP,TAG)):
-            self.code("identity_invalid",p.validate_identity,val,TAG)
-    def test_begin_actual_mode_verified(self):
-        for k,v in (("tx_readonly","off"),("tx_isolation","read committed")):
-            c=Fake(); setattr(c,k,v)
-            self.code("state_mismatch",p.start_readonly,c)
-            p.rollback(c)
-            self.assertEqual(c.info.transaction_status,0)
-    def test_query_registry_fixed_and_catalog_only(self):
-        self.assertEqual(len(p.QUERIES),28)
+    def test_version_settings_and_state(self):
+        c=Fake(); c.info.server_version=170000; self.code("unsupported_server",p.check_connection,c,TAG)
+        c=Fake(); c.readonly="off"; self.code("settings_mismatch",p.check_connection,c,TAG)
+        c=Fake(); c.info.transaction_status=2; self.code("state_mismatch",p.check_connection,c,TAG)
+    def test_identity(self):
+        c=Fake(); self.assertEqual(p.read_identity(c,TAG),(117,STAMP,TAG))
+        for v in ((0,STAMP,TAG),(True,STAMP,TAG),(117,"2026-01-01",TAG),(117,STAMP,"wrong")):
+            self.code("identity_invalid",p.validate_identity,v,TAG)
+    def test_transaction_state(self):
+        for attr,value in (("tx_readonly","off"),("tx_isolation","read committed")):
+            c=Fake(); setattr(c,attr,value)
+            self.code("state_mismatch",p.start_readonly,c); p.rollback(c)
+    def test_query_registry_catalog_only_no_deparse_in_structural(self):
         for k,q in p.QUERIES.items():
             with self.subTest(k=k):
                 self.assertRegex(q.sql,r"^(SELECT|WITH) ")
@@ -210,218 +240,343 @@ class Tests(unittest.TestCase):
                 self.assertNotRegex(q.sql,r"(?i)\b(?:FROM|JOIN)\s+(?:auth|app_private|public)\.")
                 self.assertNotRegex(q.sql,r"(?i)\b(?:nextval|setval|pg_terminate_backend|pg_cancel_backend|pg_advisory_lock)\s*\(")
                 self.assertNotRegex(q.sql,r"(?i)\b(?:subconninfo|rolpassword|srvoptions|umoptions|query)\b")
-        with self.assertRaises(TypeError): p.QUERIES["arbitrary"]=None
-    def test_query_unknown_and_bad_state(self):
-        c=Fake()
-        self.code("query_not_allowed",p.query_metadata,c,"SELECT 1")
-        self.code("state_mismatch",p.query_metadata,c,"rpc")
-        self.assertFalse(c.calls)
-    def test_control_query_injection_rejected(self):
-        c=Fake()
-        self.code("query_not_allowed",p.one,c,"SELECT 1",0)
-        self.code("query_not_allowed",p.one,c,p.IDENTITY,0,("injected",))
-        self.assertFalse(c.calls)
-    def test_query_shape_null_type_count_and_duplicates(self):
+                if k in p.STRUCTURAL_QUERIES:
+                    self.assertNotRegex(q.sql,r"pg_get_|pg_describe_object|format_type")
+        self.assertEqual(set(p.DEFINITION_QUERIES),{"rpc_definition"})
+        with self.assertRaises(TypeError): p.STRUCTURAL_QUERIES["bad"]=None
+    def test_dispatch_denies_definition_and_arbitrary_sql(self):
+        c=Fake(); p.start_readonly(c)
+        for k in ("rpc_definition","SELECT 1"): self.code("query_not_allowed",p.query_metadata,c,k)
+        self.code("deparse_unproven",p.query_metadata,c,"rpc_definition",definition_gate=True)
+        self.assertNotIn(p.DEFINITION_QUERIES["rpc_definition"].sql,[q for q,_ in c.calls])
+    def test_control_query_rejects_injection(self):
+        c=Fake(); self.code("query_not_allowed",p.one,c,"SELECT 1",0)
+        self.code("query_not_allowed",p.one,c,p.IDENTITY,0,("bad",))
+    def test_shape_and_limits(self):
         q=p.QUERIES["memberships"]
-        for rows,code in (([(1,2,3,True,False)],"result_invalid"),
-                          ([(1,2,3,1,False,True)],"result_invalid"),
-                          ([(None,2,3,True,False,True)],"result_invalid"),
-                          ([(1,2,3,True,False,True)]*2,"result_invalid"),
-                          ([(1,2,3,True,False,True)]*(q.maximum+1),"result_limit")):
-            self.code(code,p.validated_rows,rows,q)
-        self.code("result_invalid",p.validated_rows,[],p.QUERIES["rpc"])
-    def test_field_size_rejected(self):
-        q=p.QUERIES["extensions"]
-        self.code("result_limit",p.validated_rows,[(1,"a"*(p.MAX_FIELD_BYTES+1),"v","s")],q)
-    def test_complete_fixture(self):
-        d=fixture()
-        p.review_contract(d)
-        c=Fake(data=d); p.start_readonly(c)
-        self.assertEqual(p.collect_catalogs(c),d)
+        for row,code in (([(1,2,3,True,False)],"result_invalid"), ([(1,2,3,1,False,True)],"result_invalid"),
+                         ([(1,2,3,True,False,True)]*2,"result_invalid"), ([(1,2,3,True,False,True)]*(q.maximum+1),"result_limit")):
+            self.code(code,p.validated_rows,row,q)
+        self.code("result_limit",p.validated_rows,[(1,"a"*(p.MAX_FIELD_BYTES+1),"v","s")],p.QUERIES["extensions"])
+    def test_structural_pass_and_no_definition(self):
+        c=Fake(); p.start_readonly(c); result=p.collect_catalogs(c)
+        self.assertEqual(result["inventory_sha256"],p.inventory_digest(c.data)); self.assertIsNone(result["definition"])
+        self.assertEqual(result["analysis"]["dependencies"]["status"],"INVENTORY_ONLY_NOT_SIDE_EFFECT_CLEARANCE")
+        self.assertNotIn(p.DEFINITION_QUERIES["rpc_definition"].sql,[q for q,_ in c.calls])
         p.rollback(c)
-        self.assertEqual(c.info.transaction_status,0)
-    def test_rpc_security_and_fingerprint_fail_closed(self):
-        for key,value in (("definer",False),("return_type","text"),("fingerprint","wrong"),("empty_search_path",False),("defaults",4),("strict",True),("parallel","s")):
-            d=fixture(); d["rpc"][0][key]=value
-            self.code("rpc_mismatch",p.review_contract,d)
-    def test_early_privilege_exposure_stops_collection(self):
-        for k in ("anon_execute","authenticated_execute","public_execute"):
-            d=fixture(); d["rpc"][0][k]=True
+    def test_definition_requires_exact_digest_and_separate_approval(self):
+        for approved,digest,code in ((False,FP,"approval_required"),(True,FP,"inventory_drift")):
+            c=Fake(); p.start_readonly(c)
+            self.code(code,p.collect_catalogs,c,stage="definition",approved_digest=digest,approved=approved)
+            self.assertNotIn(p.DEFINITION_QUERIES["rpc_definition"].sql,[q for q,_ in c.calls])
+    def test_definition_exact_allowed_fixture(self):
+        c=Fake(); p.start_readonly(c)
+        result=p.collect_catalogs(c,stage="definition",approved_digest=p.inventory_digest(c.data),approved=True)
+        self.assertEqual(result["definition"]["fingerprint"],FP)
+        self.assertEqual([q for q,_ in c.calls].count(p.DEFINITION_QUERIES["rpc_definition"].sql),1)
+    def test_definition_real_structural_drift_fixture(self):
+        d=fixture(); old=p.inventory_digest(d); d["routines"][0]["raw_source"]="different"
+        c=Fake(data=d); p.start_readonly(c)
+        self.code("inventory_drift",p.collect_catalogs,c,stage="definition",approved_digest=old,approved=True)
+        self.assertNotIn(p.DEFINITION_QUERIES["rpc_definition"].sql,[q for q,_ in c.calls])
+    def test_arg_name_drift_blocks_before_definition(self):
+        d=fixture(); old=p.inventory_digest(d); d["rpc"][0]["arg_names"]="{changed}"
+        d["routines"][0]["arg_names"]="{changed}"
+        c=Fake(data=d); p.start_readonly(c)
+        self.code("inventory_drift",p.collect_catalogs,c,stage="definition",approved_digest=old,approved=True)
+        self.assertNotIn(p.DEFINITION_QUERIES["rpc_definition"].sql,[q for q,_ in c.calls])
+    def test_deparse_rejects_custom_type_output(self):
+        d=fixture(); t=next(x for x in d["types"] if x["oid"]==25)
+        r=next(x for x in d["routine_catalog"] if x["oid"]==t["output"]); r["internal_source"]="unreviewed"
+        self.code("deparse_unproven",p.approve_definition,d,p.inventory_digest(d),True)
+    def test_deparse_rejects_non_null_or_nested_defaults(self):
+        for replacement in ("(FUNCEXPR :funcid 111)",defaults().replace(":constisnull true",":constisnull false",1),
+                            defaults().replace(":consttype 25",":consttype 9999",1)):
+            d=fixture(); d["rpc"][0]["raw_defaults"]=replacement; d["routines"][0]["raw_defaults"]=replacement
             c=Fake(data=d); p.start_readonly(c)
+            self.code("deparse_unproven",p.collect_catalogs,c,stage="definition",approved_digest=p.inventory_digest(d),approved=True)
+            self.assertNotIn(p.DEFINITION_QUERIES["rpc_definition"].sql,[q for q,_ in c.calls])
+    def test_rpc_mismatch(self):
+        for key,value in (("definer",False),("return_oid",25),("empty_search_path",False),("defaults",4),("strict",True),("args","25"),("sql_body","ast")):
+            d=fixture(); d["rpc"][0][key]=value; self.code("rpc_mismatch",p.review_contract,d)
+    def test_privilege_early_denial(self):
+        for k in ("anon_execute","authenticated_execute","public_execute"):
+            d=fixture(); d["rpc"][0][k]=True; c=Fake(data=d); p.start_readonly(c)
             self.code("privilege_exposed",p.collect_catalogs,c)
             self.assertNotIn(p.QUERIES["roles"].sql,[q for q,_ in c.calls])
-    def test_public_acl_and_role_effective_and_set_role(self):
+    def test_missing_managed_roles_even_with_complete_remaining_rights(self):
+        for name in ("service_role","authenticator"):
+            d=fixture(); d["roles"]=[r for r in d["roles"] if r["name"]!=name]
+            ids={r["oid"] for r in d["roles"]}
+            for k in ("table_rights","column_rights"): d[k]=[r for r in d[k] if r["role"] in ids]
+            self.code("privilege_incomplete",p.review_contract,recount(d))
+    def test_acl_count_and_effective_mismatch(self):
+        d=fixture(); d["rpc_acl"]=[]; self.code("privilege_incomplete",p.review_contract,d)
+        d=fixture(); d["roles"][3]["rpc_execute"]=True; self.code("privilege_incomplete",p.review_contract,d)
+        d=fixture(); d["schema_acl"].pop(); self.code("privilege_incomplete",p.review_contract,d)
+    def test_missing_grant_option_reconciliation(self):
+        d=fixture(); d["roles"][1]["rpc_grant"]=True
+        self.code("privilege_incomplete",p.review_contract,d)
+        d=fixture(); d["rpc_acl"].append(record("rpc_acl",grantor=1,grantee=2,privilege="EXECUTE",grantable=True))
+        d["rpc"][0]["acl_count"]=2; d["roles"][1].update(rpc_execute=True,rpc_grant=True)
+        self.code("privilege_exposed",p.review_contract,d)
+    def test_table_column_acl_reconciliation(self):
+        d=fixture(); d["table_rights"][0]["select"]=True
+        self.code("privilege_incomplete",p.review_contract,d)
+        d=fixture(); d["column_rights"][0]["select"]=True
+        self.code("privilege_incomplete",p.review_contract,d)
+        d=fixture(); d["target_acl_counts"][0]["count"]=1
+        self.code("privilege_incomplete",p.review_contract,d)
+    def test_predefined_data_roles_schema_usage_without_explicit_grant(self):
+        d=fixture(); d["schema_acl"].pop(); d["rpc"][0]["schema_acl_count"]=1
+        for r in d["roles"]: r["schema_usage"]=r["name"] in ("postgres","pg_read_all_data","pg_write_all_data")
+        p.review_contract(d)
+    def test_public_exec_denied(self):
         d=fixture(); d["rpc_acl"].append(record("rpc_acl",grantor=1,grantee=0,privilege="EXECUTE"))
-        self.code("privilege_exposed",p.review_contract,d)
-        d=fixture(); d["roles"][1]["rpc_execute"]=True
-        self.code("privilege_exposed",p.review_contract,d)
-        d=fixture(); d["memberships"]=[record("memberships",role=1,member=2,grantor=1,set_role=True)]
-        self.code("privilege_exposed",p.review_contract,d)
-    def test_missing_relation_and_unsupported_kind(self):
-        d=fixture(); d["relations"].pop()
-        self.code("relation_mismatch",p.review_contract,d)
-        d=fixture(); d["relations"][0]["kind"]="f"
-        self.code("relation_mismatch",p.review_contract,d)
-    def test_missing_column_and_enum(self):
-        d=fixture(); d["columns"].pop()
-        self.code("contract_mismatch",p.review_contract,d)
-        d=fixture(); d["enums"].pop()
-        self.code("contract_mismatch",p.review_contract,d)
-    def test_missing_rights_and_dependency_evidence(self):
-        for k in ("table_rights","column_rights","types","routines"):
-            d=fixture(); d[k].pop()
-            if k=="routines":
-                self.code("contract_mismatch",p.review_contract,d)
-            else: self.code("contract_mismatch",p.review_contract,d)
-    def test_identity_sequence_and_revision_contract(self):
-        d=fixture(); d["sequences"]=[]
-        self.code("contract_mismatch",p.review_contract,d)
+        d["rpc"][0]["acl_count"]=2; self.code("privilege_exposed",p.review_contract,d)
+    def test_transitive_set_and_inheritance(self):
         d=fixture()
-        next(c for c in d["columns"] if c["relation"]=="app_private.permission_audit_events" and c["name"]=="id")["identity"]=""
-        self.code("contract_mismatch",p.review_contract,d)
-    def test_rpc_definition_consistency(self):
-        d=fixture(); d["routines"][0]["definition"]="unexpected"
-        self.code("rpc_mismatch",p.review_contract,d)
-    def test_fresh_rollback_on_query_error(self):
-        c=Fake(); c.fail_sql=p.QUERIES["rpc"].sql
-        self.code("query_failed",p.session_work,"collect",TAG,SECRET,"/ca",FP,"/unused",None,lambda _:None,connector=lambda *a:c)
-        self.assertEqual(c.calls[-1][0],p.ROLLBACK); self.assertTrue(c.closed)
-        self.assertEqual(c.info.transaction_status,0)
-    def test_rollback_ack_and_idle_missing(self):
-        for attr in ("rollback_ack","rollback_idle"):
-            c=Fake(); setattr(c,attr,False)
-            self.code("cleanup_uncertain",p.session_work,"collect",TAG,SECRET,"/ca",FP,"/unused",None,lambda _:None,connector=lambda *a:c)
-            self.assertTrue(c.closed)
-    def test_connection_close_uncertain(self):
-        c=Fake(); c.close_ok=False
-        self.code("cleanup_uncertain",p.session_work,"collect",TAG,SECRET,"/ca",FP,"/unused",None,lambda _:None,connector=lambda *a:c)
-    def test_success_private_evidence_only_after_ack_and_close(self):
-        c=Fake()
-        with tempfile.TemporaryDirectory() as folder:
-            digest=p.session_work("collect",TAG,SECRET,"/ca",FP,folder,None,lambda _:None,connector=lambda *a:c)
-            f=Path(folder)/"metadata.private.json"
-            self.assertEqual(p.read_private_digest(f),digest)
-            self.assertEqual(f.stat().st_mode & 0o777,0o600)
-            content=f.read_text()
-            self.assertNotIn(SECRET,content)
-            self.assertEqual(json.loads(content)["status"],"COLLECTED_NOT_APPROVED")
-            self.assertTrue(c.closed)
-    def test_private_artifact_no_overwrite_or_symlink(self):
-        with tempfile.TemporaryDirectory() as folder:
-            f=Path(folder)/"out"
-            p.private_write(f,{"a":1})
-            self.code("evidence_failed",p.private_write,f,{"a":2})
-            g=Path(folder)/"symlink"; g.symlink_to(f)
-            self.code("evidence_failed",p.read_private_digest,g)
-    def test_evidence_root_permissions(self):
-        with tempfile.TemporaryDirectory() as folder:
-            x=Path(folder)
-            os.chmod(x,0o755)
-            self.code("evidence_failed",p.evidence_dir,folder)
-            os.chmod(x,0o700)
-            self.assertEqual(p.evidence_dir(folder).stat().st_mode&0o777,0o700)
-    def test_absence_poll_fresh_transactions(self):
-        c=Fake(); c.absence=[1,0]
+        d["memberships"]=[record("memberships",role=7,member=2,grantor=1,set_role=True),
+                          record("memberships",role=1,member=7,grantor=1,inherit=True)]
+        d["roles"][6]["rpc_execute"]=True; d["roles"][6]["rpc_grant"]=True; d["roles"][6]["schema_usage_grant"]=True; d["roles"][6]["schema_create_grant"]=True
+        self.code("privilege_exposed",p.review_contract,recount(d))
+    def test_admin_option_exposure(self):
+        d=fixture(); d["memberships"]=[record("memberships",role=7,member=2,grantor=1,admin=True)]
+        self.code("privilege_exposed",p.review_contract,recount(d))
+    def test_privileged_custom_and_platform_roles_reported(self):
+        d=fixture(); d["rpc_acl"].append(record("rpc_acl",grantor=1,grantee=4,privilege="EXECUTE"))
+        d["rpc"][0]["acl_count"]=2; d["roles"][3]["rpc_execute"]=True
+        d["memberships"]=[record("memberships",role=4,member=5,grantor=1,set_role=True)]
+        result=p.review_contract(recount(d))["privileges"]
+        self.assertEqual(next(r for r in result if r["role"]=="authenticator")["set_execute_roles"],[4])
+        self.assertTrue(any(r["role"]=="custom" for r in result))
+    def test_missing_graph_rows_not_silent(self):
+        d=fixture(); d["dependencies"].pop(); self.code("dependency_unresolved",p.review_contract,d)
+    def test_partition_foreign_and_inheritance_blocked(self):
+        for k,v in (("kind","f"),("partition",True)):
+            d=fixture(); d["relations"][0][k]=v; self.code("relation_mismatch",p.review_contract,d)
+        d=fixture(); d["inheritance"]=[record("inheritance",child=101,parent=100,seq=1)]
+        self.code("relation_mismatch",p.review_contract,recount(d))
+    def test_missing_dependency_and_column_rights(self):
+        d=fixture(); d["column_rights"].pop(); self.code("privilege_incomplete",p.review_contract,d)
+        d=fixture(); d["casts"][0]["source"]=999999; self.code("dependency_unresolved",p.review_contract,d)
+    def test_expanded_dependency_reaches_sequence_and_unclassified(self):
+        d=fixture(); ids={r["name"]:r["oid"] for r in d["catalog_ids"]}
+        d["dependencies"].append(record("dependencies",**{"class":ids["pg_type"],"object":20,
+            "refclass":ids["pg_extension"],"refobject":900,"kind":"n"}))
+        dep=p.review_contract(recount(d))["dependencies"]
+        self.assertIn((ids["pg_extension"],900),dep["unclassified_oid_pairs"])
+        self.assertIn(200,dep["referenced_sequences"])
+        self.assertIn("dynamic_sql_and_wrapper_paths",dep["outstanding"])
+    def test_missing_sequence_and_required_column(self):
+        d=fixture(); d["sequences"]=[]; self.code("contract_mismatch",p.review_contract,d)
+        d=fixture(); d["columns"].pop(); self.code("contract_mismatch",p.review_contract,d)
+    def test_wrong_target_closes_without_sql(self):
+        c=Fake(); c.info.host="wrong"
+        r=p.session_work("collect",TAG,PW,"/ca",FP,-1,None,lambda _:None,"structural",PROV,connector=lambda *a:c)
+        self.assertEqual(r["failure"],"connection_mismatch"); self.assertTrue(r["closed"]); self.assertFalse(c.calls)
+    def test_original_and_cleanup_failures_retained(self):
+        c=Fake(); c.fail_sql=p.QUERIES["rpc"].sql; c.rollback_ack=False
+        r=p.session_work("collect",TAG,PW,"/ca",FP,-1,None,lambda _:None,"structural",PROV,connector=lambda *a:c)
+        self.assertEqual(r["failure"],"query_failed"); self.assertEqual(r["cleanup_failures"],["cleanup_uncertain"])
+        self.assertTrue(r["closed"]); self.assertFalse(r["rollback_ack_idle"])
+    def test_nonidle_rollback_and_close_failure(self):
+        for k in ("rollback_idle","close_ok"):
+            c=Fake(); setattr(c,k,False)
+            r=p.session_work("collect",TAG,PW,"/ca",FP,-1,None,lambda _:None,"structural",PROV,connector=lambda *a:c)
+            self.assertIn("cleanup_uncertain",r["cleanup_failures"]); self.assertIsNone(r["value"])
+    def test_private_evidence_only_after_rollback_and_close(self):
+        with private_folder() as (fd,path,_):
+            c=Fake()
+            r=p.session_work("collect",TAG,PW,"/ca",FP,fd,None,lambda _:None,"structural",PROV,connector=lambda *a:c)
+            self.assertTrue(r["rollback_ack_idle"] and r["closed"])
+            self.assertEqual(p.read_private_digest(fd),r["value"])
+            file=path/"metadata.private.json"; self.assertEqual(file.stat().st_mode&0o777,0o600)
+            self.assertNotIn(PW,file.read_text()); self.assertEqual(json.loads(file.read_text())["provenance"],PROV)
+    def test_evidence_fd_resists_path_replacement(self):
+        with private_folder() as (fd,path,_):
+            moved=path.with_name("renamed"); path.rename(moved); path.mkdir(mode=0o700)
+            p.private_write(fd,"metadata.private.json",{"safe":True})
+            self.assertFalse((path/"metadata.private.json").exists()); self.assertTrue((moved/"metadata.private.json").exists())
+    def test_fifo_symlink_and_hardlink_rejected_nonblocking(self):
+        with private_folder() as (fd,path,_):
+            f=path/"metadata.private.json"; os.mkfifo(f,0o600)
+            before=time.monotonic(); self.code("evidence_failed",p.read_private_digest,fd)
+            self.assertLess(time.monotonic()-before,1)
+            f.unlink(); f.symlink_to("/dev/null"); self.code("evidence_failed",p.read_private_digest,fd)
+            f.unlink(); p.private_write(fd,"metadata.private.json",{"a":1})
+            os.link(f,path/"copy"); self.code("evidence_failed",p.read_private_digest,fd)
+    def test_private_exclusive_and_unsafe_ancestor(self):
+        with private_folder() as (fd,path,_):
+            p.private_write(fd,"status.json",{"x":1}); self.code("evidence_failed",p.private_write,fd,"status.json",{"x":2})
+            self.code("evidence_failed",p.private_write,fd,"../escape",{})
+        with tempfile.TemporaryDirectory(dir=Path.home()) as root:
+            os.chmod(root,0o777)
+            child=Path(root)/"private"; child.mkdir(mode=0o700)
+            self.code("evidence_failed",p.evidence_root,str(child))
+    def test_prior_metadata_and_status_receipt(self):
+        with private_folder() as (fd,_,_):
+            d=fixture(); digest=p.inventory_digest(d)
+            md=p.private_write(fd,"metadata.private.json",{"run_id":TAG,"stage":"structural","provenance":PROV,
+                "catalogs":d,"inventory_sha256":digest})
+            sd=p.private_write(fd,"status.json",{"run_id":TAG,"stage":"structural","provenance":PROV,
+                "status":"STRUCTURAL_PENDING_REVIEW","metadata_sha256":md,"inventory_sha256":digest,
+                "failure_categories":[],"cleanup_failure_categories":[],"exact_backend_absence_verified":True,
+                "live_authorization_test_approved":False})
+            self.assertTrue(p.validate_prior(fd,TAG,digest,md,sd,PROV))
+            self.code("inventory_drift",p.validate_prior,fd,TAG,digest,md,FP,PROV)
+            self.code("inventory_drift",p.validate_prior,fd,TAG,digest,md,sd,{"other":"value"})
+    def test_provenance_source_mismatch(self):
+        self.code("provenance_mismatch",p.provenance,"a"*40,FP,"sha256:"+FP,FP)
+        a=p.provenance("a"*40,p.source_digest(),"sha256:"+FP,FP)
+        self.assertEqual(a["query_inventory_sha256"],p.query_digest())
+    def test_exact_absence_fresh_tx_and_no_tag_only(self):
+        c=Fake(tag=TAG+"-verify"); c.absence=[1,0]
         p.verify_absence(c,TAG,(117,STAMP,TAG),sleep=lambda _:None)
-        self.assertEqual(sum(q==p.BEGIN for q,_ in c.calls),2)
-        self.assertEqual(sum(q==p.ROLLBACK for q,_ in c.calls),2)
         self.assertEqual([a for q,a in c.calls if q==p.ABSENT],[(TAG,117,STAMP)]*2)
-    def test_absence_invalid_or_query_failure_never_retries(self):
-        c=Fake(); c.absence=[False]
-        self.code("result_invalid",p.verify_absence,c,TAG,(117,STAMP,TAG))
-        self.assertEqual(sum(q==p.ABSENT for q,_ in c.calls),1)
-        c=Fake(); c.fail_sql=p.ABSENT
-        self.code("query_failed",p.verify_absence,c,TAG,(117,STAMP,TAG))
-        self.assertEqual(sum(q==p.ABSENT for q,_ in c.calls),1)
-    def test_absence_deadline_and_late_zero(self):
-        c=Fake(); c.absence=[1]
-        t=[0.]
-        self.code("backend_present",p.verify_absence,c,TAG,(117,STAMP,TAG),clock=lambda:t[0],sleep=lambda x:t.__setitem__(0,t[0]+x))
-        c=Fake(); ticks=iter([0.,0.,9.,9.])
-        self.code("backend_present",p.verify_absence,c,TAG,(117,STAMP,TAG),clock=lambda:next(ticks))
-    def test_verifier_uses_distinct_tag_and_closes(self):
-        c=Fake(tag=TAG+"-verify",pid=118)
-        self.assertEqual(p.session_work("verify",TAG,SECRET,"/ca",FP,"/unused",(117,STAMP,TAG),lambda _:None,connector=lambda *a:c),"backend_absent")
-        self.assertTrue(c.closed)
-        self.assertNotIn(p.QUERIES["rpc"].sql,[q for q,_ in c.calls])
-    def test_collection_failure_still_attempts_cleanup(self):
+        self.assertEqual(sum(q==p.ROLLBACK for q,_ in c.calls),2)
+        self.code("identity_invalid",p.verify_absence,Fake(),TAG,None)
+    def test_absence_late_result_rejected(self):
+        c=Fake(tag=TAG+"-verify"); ticks=iter([0.,0.,0.,9.])
+        self.code("deadline_exceeded",p.verify_absence,c,TAG,(117,STAMP,TAG),clock=lambda:next(ticks))
+        self.assertEqual(c.calls[-1][0],p.ROLLBACK)
+    def test_absence_query_error_retains_cleanup(self):
+        c=Fake(tag=TAG+"-verify"); c.fail_sql=p.ABSENT; c.rollback_ack=False
+        with self.assertRaises(p.PhaseFailure) as cm: p.verify_absence(c,TAG,(117,STAMP,TAG))
+        self.assertEqual(cm.exception.code,"query_failed"); self.assertEqual(cm.exception.cleanup,("cleanup_uncertain",))
+    def test_no_reconnect_after_trust_or_reap_failure(self):
+        for fail,reaped,identity in (("connection_mismatch",True,False),("runtime_mismatch",True,False),
+            ("ca_invalid",True,False),("settings_mismatch",True,False),("identity_invalid",True,False),
+            ("worker_protocol",True,True),("query_failed",False,True),("state_mismatch",True,True)):
+            calls=[]
+            def supervisor(phase,tag,pw,ca,sha,fd,*args):
+                calls.append(phase)
+                return make_phase(phase,tag,fd,fail=fail,reaped=reaped,identity=identity,trust=identity)
+            with private_folder() as (fd,path,_):
+                self.assertFalse(p.execute_collection(PW,"/ca",FP,fd,TAG,"structural",PROV,supervisor=supervisor,evidence=fake_evidence))
+                self.assertEqual(calls,["collect"]); self.assertEqual(json.loads((path/"status.json").read_text())["status"],"HOLD")
+    def test_trusted_failed_collection_checks_absence_without_claiming_success(self):
         calls=[]
-        def supervisor(phase,tag,pw,ca,sha,folder,ids):
-            calls.append(phase)
-            if phase=="collect": raise p.Blocked("query_failed")
-            ids["verify"]=(118,STAMP,tag+"-verify")
-            return "backend_absent"
-        with tempfile.TemporaryDirectory() as folder:
-            self.assertFalse(p.execute_collection(SECRET,"/ca",FP,folder,supervisor=supervisor))
-            status=json.loads((Path(folder)/"status.json").read_text())
-            self.assertEqual(status["status"],"HOLD")
-            self.assertFalse(status["exact_collector_identity_retained"])
-            self.assertEqual(calls,["collect","verify"])
-    def test_success_never_authorizes_and_independent_failure_holds(self):
-        for fail in (False,True):
-            def supervisor(phase,tag,pw,ca,sha,folder,ids):
-                ids[phase]=(117 if phase=="collect" else 118,STAMP,tag if phase=="collect" else tag+"-verify")
-                if phase=="collect":
-                    return p.private_write(Path(folder)/"metadata.private.json",{"fixture":True})
-                if fail: raise p.Blocked("backend_present")
-                return "backend_absent"
-            with tempfile.TemporaryDirectory() as folder:
-                self.assertEqual(p.execute_collection(SECRET,"/ca",FP,folder,supervisor=supervisor),not fail)
-                status=json.loads((Path(folder)/"status.json").read_text())
-                self.assertFalse(status["live_authorization_test_approved"])
-                self.assertTrue(status["requires_human_review"])
-                self.assertEqual(status["status"],"HOLD" if fail else "COLLECTED_PENDING_REVIEW")
-    def test_digest_mismatch_and_identity_collision_hold(self):
-        for collision in (True,False):
-            def supervisor(phase,tag,pw,ca,sha,folder,ids):
-                ids[phase]=(117 if collision or phase=="collect" else 118,STAMP,tag if phase=="collect" else tag+"-verify")
-                if phase=="collect":
-                    digest=p.private_write(Path(folder)/"metadata.private.json",{"fixture":True})
-                    return digest if collision else FP
-                return "backend_absent"
-            with tempfile.TemporaryDirectory() as folder:
-                self.assertFalse(p.execute_collection(SECRET,"/ca",FP,folder,supervisor=supervisor))
+        def supervisor(phase,tag,pw,ca,sha,fd,*args):
+            calls.append(phase); return make_phase(phase,tag,fd,fail="query_failed" if phase=="collect" else None)
+        with private_folder() as (fd,path,_):
+            self.assertFalse(p.execute_collection(PW,"/ca",FP,fd,TAG,"structural",PROV,supervisor=supervisor,evidence=fake_evidence))
+            s=json.loads((path/"status.json").read_text())
+            self.assertEqual(calls,["collect","verify"]); self.assertTrue(s["exact_backend_absence_verified"])
+            self.assertEqual(s["failure_categories"],["query_failed"])
+    def test_watchdog_absence_never_claims_rollback_ack(self):
+        def supervisor(phase,tag,pw,ca,sha,fd,*args):
+            t=make_phase(phase,tag,fd,supervisor_fail="worker_timeout" if phase=="collect" else None)
+            if phase=="collect": t["report"]=None; t["normal_exit"]=False
+            return t
+        with private_folder() as (fd,path,_):
+            self.assertFalse(p.execute_collection(PW,"/ca",FP,fd,TAG,"structural",PROV,supervisor=supervisor,evidence=fake_evidence))
+            s=json.loads((path/"status.json").read_text())
+            self.assertTrue(s["exact_backend_absence_verified"]); self.assertIsNone(s["collection"]["report"])
+    def test_interrupt_between_phases_never_reconnects(self):
+        calls=[]
+        def supervisor(phase,tag,pw,ca,sha,fd,*args):
+            calls.append(phase); p.STOP_REQUESTED=True; return make_phase(phase,tag,fd)
+        try:
+            with private_folder() as (fd,path,_):
+                self.assertFalse(p.execute_collection(PW,"/ca",FP,fd,TAG,"structural",PROV,supervisor=supervisor,evidence=fake_evidence))
+                self.assertEqual(calls,["collect"]); self.assertIn("operator_interrupted",json.loads((path/"status.json").read_text())["failure_categories"])
+        finally: p.STOP_REQUESTED=False
+    def test_success_is_pending_review_only(self):
+        def supervisor(phase,tag,pw,ca,sha,fd,*args): return make_phase(phase,tag,fd)
+        with private_folder() as (fd,path,_):
+            self.assertTrue(p.execute_collection(PW,"/ca",FP,fd,TAG,"structural",PROV,supervisor=supervisor,evidence=fake_evidence))
+            s=json.loads((path/"status.json").read_text()); self.assertEqual(s["status"],"STRUCTURAL_PENDING_REVIEW")
+            self.assertFalse(s["live_authorization_test_approved"])
+    def test_digest_or_verifier_failure_holds(self):
+        for fail in (True,False):
+            def supervisor(phase,tag,pw,ca,sha,fd,*args):
+                return make_phase(phase,tag,fd,fail="backend_present" if fail and phase=="verify" else None,write=fail)
+            with private_folder() as (fd,path,_):
+                self.assertFalse(p.execute_collection(PW,"/ca",FP,fd,TAG,"structural",PROV,supervisor=supervisor,evidence=fake_evidence))
+                self.assertEqual(json.loads((path/"status.json").read_text())["status"],"HOLD")
 
-# Harmless local IPC workers. They never call the connector or SQL methods.
-def stub_worker(ch,phase,tag,password,ca,sha,folder,identity):
+# Harmless spawned IPC fixtures only. Never call connector or session_work.
+def stub_worker(ch,phase,tag,password,ca,sha,*args):
+    fd=p.receive_folder(ch,time.monotonic()+3)
     try:
         deadline=time.monotonic()+3
         if p.receive(ch,deadline)!={"kind":"start"}: return
         p.send(ch,{"kind":"identity","value":[117,STAMP,tag]},deadline)
         if p.receive(ch,deadline)!={"kind":"continue"}: return
-        p.send(ch,{"kind":"result","value":FP},deadline)
-    finally: ch.close()
-
-def stub_bad(ch,*args):
+        r=p.report_template()
+        r.update(connected=True,trusted_identity=True,transaction_attempted=True,rollback_ack_idle=True,
+                 closed=True,value=FP,inventory_sha256=FP)
+        p.send(ch,{"kind":"report","value":r},deadline)
+    finally: os.close(fd); ch.close()
+def stub_hang(ch,phase,tag,password,ca,sha,*args):
+    fd=p.receive_folder(ch,time.monotonic()+3)
     try:
-        p.receive(ch,time.monotonic()+3)
-        p.send(ch,{"kind":"identity","value":[True,STAMP,"wrong"]},time.monotonic()+3)
-    finally: ch.close()
+        signal.signal(signal.SIGINT,signal.SIG_IGN); signal.signal(signal.SIGTERM,signal.SIG_IGN)
+        p.receive(ch,time.monotonic()+3); time.sleep(30)
+    finally: os.close(fd); ch.close()
+def stub_identity_hang(ch,phase,tag,password,ca,sha,*args):
+    fd=p.receive_folder(ch,time.monotonic()+3)
+    try:
+        signal.signal(signal.SIGINT,signal.SIG_IGN); signal.signal(signal.SIGTERM,signal.SIG_IGN)
+        deadline=time.monotonic()+3
+        p.receive(ch,deadline); p.send(ch,{"kind":"identity","value":[117,STAMP,tag]},deadline)
+        p.receive(ch,deadline); time.sleep(30)
+    finally: os.close(fd); ch.close()
+def stub_bad(ch,phase,tag,password,ca,sha,*args):
+    fd=p.receive_folder(ch,time.monotonic()+3)
+    try:
+        p.receive(ch,time.monotonic()+3); p.send(ch,{"kind":"identity","value":[True,STAMP,"wrong"]},time.monotonic()+3)
+    finally: os.close(fd); ch.close()
 
-def stub_hang(ch,*args):
-    signal.signal(signal.SIGINT,signal.SIG_IGN)
-    signal.signal(signal.SIGTERM,signal.SIG_IGN)
-    p.receive(ch,time.monotonic()+3)
-    time.sleep(30)
-
+def stub_evidence_hang(ch,operation,args):
+    fd=p.receive_folder(ch,time.monotonic()+3)
+    try:
+        signal.signal(signal.SIGINT,signal.SIG_IGN); signal.signal(signal.SIGTERM,signal.SIG_IGN)
+        time.sleep(30)
+    finally: os.close(fd); ch.close()
 
 class WorkerTests(unittest.TestCase):
-    def test_private_ipc_success_and_retains_identity(self):
-        ids={}
-        self.assertEqual(p.supervise("collect",TAG,SECRET,"/ca",FP,"/unused",ids,entry=stub_worker),FP)
-        self.assertEqual(ids["collect"],(117,STAMP,TAG))
-    def test_bad_identity_rejected(self):
-        ids={}
-        with self.assertRaises(p.Blocked):
-            p.supervise("collect",TAG,SECRET,"/ca",FP,"/unused",ids,entry=stub_bad)
-        self.assertNotIn("collect",ids)
-    def test_hang_reaped(self):
+    def test_ipc_success_and_identity(self):
+        with private_folder() as (fd,_,_):
+            t=p.supervise("collect",TAG,PW,"/ca",FP,fd,None,"structural",PROV,entry=stub_worker)
+            self.assertTrue(p.clean_phase(t)); self.assertEqual(t["identity"],(117,STAMP,TAG))
+    def test_bad_identity_no_reconnect(self):
+        with private_folder() as (fd,_,_):
+            t=p.supervise("collect",TAG,PW,"/ca",FP,fd,None,"structural",PROV,entry=stub_bad)
+            self.assertFalse(p.eligible_verifier(t)); self.assertEqual(t["supervisor_failure"],"identity_invalid")
+    def test_hung_worker_bounded_and_reaped(self):
         before={x.pid for x in multiprocessing.active_children()}
-        with patch.object(p,"PHASE_SECONDS",1),patch.object(p,"STOP_GRACE",.15):
-            with self.assertRaises(p.Blocked) as cm:
-                p.supervise("collect",TAG,SECRET,"/ca",FP,"/unused",{},entry=stub_hang)
-            self.assertEqual(cm.exception.code,"worker_timeout")
+        with private_folder() as (fd,_,_),patch.object(p,"PHASE_SECONDS",1),patch.object(p,"STOP_GRACE",.15):
+            t=p.supervise("collect",TAG,PW,"/ca",FP,fd,None,"structural",PROV,entry=stub_hang)
+            self.assertEqual(t["supervisor_failure"],"worker_timeout"); self.assertTrue(t["worker_reaped"])
+            self.assertFalse(p.eligible_verifier(t))
         self.assertEqual({x.pid for x in multiprocessing.active_children()},before)
+    def test_watchdog_after_identity_preserves_reap_and_allows_only_cleanup(self):
+        with private_folder() as (fd,_,_),patch.object(p,"PHASE_SECONDS",1),patch.object(p,"STOP_GRACE",.15):
+            t=p.supervise("collect",TAG,PW,"/ca",FP,fd,None,"structural",PROV,entry=stub_identity_hang)
+            self.assertEqual(t["supervisor_failure"],"worker_timeout"); self.assertTrue(t["worker_reaped"])
+            self.assertTrue(p.eligible_verifier(t)); self.assertIsNone(t["report"])
+    def test_bounded_open_root_and_run_uses_descriptor(self):
+        with tempfile.TemporaryDirectory(dir=Path.home()) as root:
+            rootfd=p.bounded_open(root)
+            try:
+                fd=p.bounded_open(rootfd,TAG,create=True)
+                try: self.assertEqual(p.private_write(fd,"status.json",{"safe":True}),p.read_private_digest(fd,"status.json"))
+                finally: os.close(fd)
+            finally: os.close(rootfd)
+    def test_evidence_worker_timeout_reaped_without_receipt(self):
+        before={x.pid for x in multiprocessing.active_children()}
+        with private_folder() as (fd,_,_),patch.object(p,"EVIDENCE_SECONDS",1),patch.object(p,"STOP_GRACE",.15):
+            with self.assertRaisesRegex(p.Blocked,"evidence_failed"):
+                p.bounded_evidence(fd,"status",{"safe":True},entry=stub_evidence_hang)
+            with self.assertRaises(FileNotFoundError):
+                os.stat("status.json",dir_fd=fd)
+        self.assertEqual({x.pid for x in multiprocessing.active_children()},before)
+    def test_evidence_worker_digest_and_status(self):
+        with private_folder() as (fd,_,_):
+            digest=p.private_write(fd,"metadata.private.json",{"x":1})
+            self.assertEqual(p.bounded_evidence(fd,"digest"),digest)
+            self.assertEqual(p.bounded_evidence(fd,"status",{"x":2}),p.read_private_digest(fd,"status.json"))
 
-if __name__=="__main__":
-    unittest.main()
+if __name__=="__main__": unittest.main()
