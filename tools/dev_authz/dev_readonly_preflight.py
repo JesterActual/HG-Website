@@ -1,0 +1,1674 @@
+"""Step 50d.97 staged catalog-only DEV collector; offline review, no live approval.
+
+Separate from the mutation runner; no test SQL path, DSN input, or arbitrary
+query input. The live entrypoint requires a future explicit approval.
+"""
+from __future__ import annotations
+
+import argparse
+import array
+from datetime import datetime, timedelta, timezone
+import getpass
+import ctypes
+import hashlib
+import importlib.metadata
+import json
+import multiprocessing
+import os
+from pathlib import Path
+import platform
+import re
+import signal
+import socket
+import stat
+import sys
+import time
+import uuid
+import warnings
+
+from dataclasses import dataclass
+from types import MappingProxyType
+
+RPC_SIGNATURE = "public.hg_admin_change_authorization(uuid,text,text,text,text,bigint,text)"
+TABLES = (
+    "auth.users", "auth.sessions", "auth.mfa_factors",
+    "app_private.member_role_grants", "app_private.member_permission_overrides",
+    "app_private.member_permission_revisions", "app_private.permission_audit_events",
+    "app_private.permission_catalog", "app_private.role_permission_defaults",
+    "public.member_profiles",
+)
+# Every target is a literal in this reviewed source, not a SQL input.
+TARGETS = """WITH targets AS (
+ SELECT c.oid, n.oid AS namespace_oid, n.nspname || '.' || c.relname AS name
+ FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace
+ WHERE n.nspname || '.' || c.relname IN (
+ 'auth.users','auth.sessions','auth.mfa_factors','app_private.member_role_grants',
+ 'app_private.member_permission_overrides','app_private.member_permission_revisions',
+ 'app_private.permission_audit_events','app_private.permission_catalog',
+ 'app_private.role_permission_defaults','public.member_profiles')
+)"""
+ROUTINES = TARGETS + """, routines AS (
+ SELECT p.oid FROM pg_catalog.pg_proc p JOIN pg_catalog.pg_namespace n ON n.oid=p.pronamespace
+ WHERE (n.nspname='public' AND p.proname='hg_admin_change_authorization')
+    OR (n.nspname='auth' AND p.proname IN ('uid','jwt'))
+ UNION SELECT g.tgfoid FROM pg_catalog.pg_trigger g JOIN targets t ON t.oid=g.tgrelid
+ UNION SELECT e.evtfoid FROM pg_catalog.pg_event_trigger e
+)"""
+# Exact fingerprint construction from the reviewed rollback runner.
+FINGERPRINT = """pg_catalog.encode(pg_catalog.sha256(pg_catalog.convert_to(
+      pg_catalog.jsonb_build_array(r.definition, r.proowner, r.proconfig, r.acl)::text,
+      'UTF8')), 'hex')"""
+
+@dataclass(frozen=True)
+class Query:
+    sql: str
+    fields: tuple
+    minimum: int
+    maximum: int
+    key_count: int
+
+def spec(sql, fields, minimum=0, maximum=2048, key_count=1):
+    # The limit is part of the closed, source-defined query inventory. One
+    # extra row proves overflow rather than silently truncating evidence.
+    return Query(sql.strip() + f"\nLIMIT {maximum + 1}",
+                 tuple(tuple(f.split(':')) for f in fields.split()),
+                 minimum, maximum, key_count)
+
+STRUCTURAL_QUERIES = MappingProxyType({
+    "rpc": spec(f"""
+SELECT p.oid::bigint, o.rolname::text, l.lanname::text,
+ p.prorettype::bigint, p.prokind::text,p.provolatile::text,p.prosecdef,p.proretset,p.proisstrict,
+ p.proparallel::text,p.pronargs::int,p.pronargdefaults::int,p.proargtypes::text,
+ p.proallargtypes::text,p.proargmodes::text,p.proargdefaults::text,p.prosqlbody::text,
+ p.proargnames::text,p.procost::text,p.prorows::text,p.prosupport::oid::bigint,p.protrftypes::text,p.proleakproof,
+ p.proconfig::text,p.proconfig = ARRAY['search_path=""']::text[],
+ p.proowner::bigint,p.pronamespace::bigint,
+ coalesce(p.proacl,pg_catalog.acldefault('f',p.proowner))::text,p.proacl IS NULL,
+ (SELECT count(*) FROM pg_catalog.aclexplode(coalesce(p.proacl,pg_catalog.acldefault('f',p.proowner)))),
+ coalesce(n.nspacl,pg_catalog.acldefault('n',n.nspowner))::text,n.nspowner::bigint,
+ (SELECT count(*) FROM pg_catalog.aclexplode(coalesce(n.nspacl,pg_catalog.acldefault('n',n.nspowner)))),
+ pg_catalog.has_function_privilege('anon',p.oid,'EXECUTE'),
+ pg_catalog.has_function_privilege('authenticated',p.oid,'EXECUTE'),
+ EXISTS (SELECT 1 FROM pg_catalog.aclexplode(
+   coalesce(p.proacl,pg_catalog.acldefault('f',p.proowner))) a
+   WHERE a.grantee=0 AND a.privilege_type='EXECUTE')
+FROM pg_catalog.pg_proc p JOIN pg_catalog.pg_roles o ON o.oid=p.proowner
+ JOIN pg_catalog.pg_language l ON l.oid=p.prolang
+ JOIN pg_catalog.pg_namespace n ON n.oid=p.pronamespace
+WHERE p.oid=pg_catalog.to_regprocedure('{RPC_SIGNATURE}') AND p.prokind='f'
+""", "oid:i owner:s language:s return_oid:i kind:s volatility:s definer:b set_return:b strict:b parallel:s nargs:i defaults:i args:s all_args:?s modes:?s raw_defaults:?s sql_body:?s arg_names:?s cost:s rows:s support:i transforms:?s leakproof:b config:?s empty_search_path:?b owner_oid:i namespace_oid:i raw_acl:s default_acl:b acl_count:i schema_acl:s schema_owner:i schema_acl_count:i anon_execute:b authenticated_execute:b public_execute:b", 1, 1),
+    "schema_acl": spec(f"""
+SELECT a.grantor::bigint,a.grantee::bigint,a.privilege_type,a.is_grantable
+FROM pg_catalog.pg_proc p JOIN pg_catalog.pg_namespace n ON n.oid=p.pronamespace
+ CROSS JOIN LATERAL pg_catalog.aclexplode(coalesce(n.nspacl,pg_catalog.acldefault('n',n.nspowner))) a
+WHERE p.oid=pg_catalog.to_regprocedure('{RPC_SIGNATURE}') ORDER BY 1,2,3,4
+""", "grantor:i grantee:i privilege:s grantable:b", 0, 2048, 3),
+    "rpc_acl": spec(f"""
+SELECT a.grantor::bigint,a.grantee::bigint,a.privilege_type,a.is_grantable
+FROM pg_catalog.pg_proc p CROSS JOIN LATERAL pg_catalog.aclexplode(
+ coalesce(p.proacl,pg_catalog.acldefault('f',p.proowner))) a
+WHERE p.oid=pg_catalog.to_regprocedure('{RPC_SIGNATURE}')
+ORDER BY 1,2,3,4
+""", "grantor:i grantee:i privilege:s grantable:b", 0, 2048, 3),
+    "roles": spec(f"""
+SELECT r.oid::bigint,r.rolname::text,r.rolsuper,r.rolinherit,r.rolcreaterole,
+ r.rolcreatedb,r.rolcanlogin,r.rolreplication,r.rolbypassrls,
+ pg_catalog.has_function_privilege(r.oid,p.oid,'EXECUTE'),
+ pg_catalog.has_schema_privilege(r.oid,p.pronamespace,'USAGE'),
+ pg_catalog.has_function_privilege(r.oid,p.oid,'EXECUTE WITH GRANT OPTION'),
+ pg_catalog.has_schema_privilege(r.oid,p.pronamespace,'USAGE WITH GRANT OPTION'),
+ pg_catalog.has_schema_privilege(r.oid,p.pronamespace,'CREATE'),
+ pg_catalog.has_schema_privilege(r.oid,p.pronamespace,'CREATE WITH GRANT OPTION')
+FROM pg_catalog.pg_roles r CROSS JOIN pg_catalog.pg_proc p
+WHERE p.oid=pg_catalog.to_regprocedure('{RPC_SIGNATURE}') ORDER BY r.oid
+""", "oid:i name:s super:b inherit:b create_role:b create_db:b login:b replication:b bypass_rls:b rpc_execute:b schema_usage:b rpc_grant:b schema_usage_grant:b schema_create:b schema_create_grant:b", 3),
+    "database": spec("""
+SELECT d.oid::bigint,d.datdba::bigint FROM pg_catalog.pg_database d WHERE d.datname=current_database()
+""", "oid:i owner:i", 1, 1),
+    "graph_counts": spec("""
+SELECT (SELECT count(*) FROM pg_catalog.pg_roles),
+ (SELECT count(*) FROM pg_catalog.pg_auth_members),
+ (SELECT count(*) FROM pg_catalog.pg_depend),
+ (SELECT count(*) FROM pg_catalog.pg_type),
+ (SELECT count(*) FROM pg_catalog.pg_proc),
+ (SELECT count(*) FROM pg_catalog.pg_class),
+ (SELECT count(*) FROM pg_catalog.pg_cast),
+ (SELECT count(*) FROM pg_catalog.pg_foreign_table),
+ (SELECT count(*) FROM pg_catalog.pg_inherits)
+""", "roles:i memberships:i dependencies:i types:i routine_catalog:i relation_catalog:i casts:i foreign_tables:i inheritance:i", 1, 1),
+    "memberships": spec("""
+SELECT m.roleid::bigint,m.member::bigint,m.grantor::bigint,
+ m.admin_option,m.inherit_option,m.set_option
+FROM pg_catalog.pg_auth_members m ORDER BY 1,2,3
+""", "role:i member:i grantor:i admin:b inherit:b set_role:b", key_count=3),
+    "relations": spec(TARGETS + """
+SELECT t.name,c.oid::bigint,c.relkind::text,c.relpersistence::text,
+ c.relowner::bigint,c.relrowsecurity,c.relforcerowsecurity,c.relispartition,
+ c.relacl::text,n.nspacl::text,n.nspowner::bigint
+FROM targets t JOIN pg_catalog.pg_class c ON c.oid=t.oid
+ JOIN pg_catalog.pg_namespace n ON n.oid=t.namespace_oid ORDER BY t.name
+""", "name:s oid:i kind:s persistence:s owner:i rls:b force_rls:b partition:b acl:?s schema_acl:?s schema_owner:i", 10, 10),
+    "columns": spec(TARGETS + """
+SELECT t.name,a.attnum::int,a.attname::text,a.atttypid::bigint,
+ a.atttypmod::text,a.attnotnull,
+ a.attidentity::text,a.attgenerated::text,a.attacl::text,
+ d.adbin::text,coalesce(d.oid,0)::bigint
+FROM targets t JOIN pg_catalog.pg_attribute a ON a.attrelid=t.oid
+ LEFT JOIN pg_catalog.pg_attrdef d ON d.adrelid=a.attrelid AND d.adnum=a.attnum
+WHERE a.attnum>0 AND NOT a.attisdropped ORDER BY 1,2
+""", "relation:s number:i name:s type_oid:i typmod:s not_null:b identity:s generated:s acl:?s expression:?s default_oid:i", 10, 2048, 2),
+    "types": spec(TARGETS + """
+SELECT y.oid::bigint,n.nspname::text,y.typname::text,y.typtype::text,
+ y.typcategory::text,y.typbasetype::bigint,y.typelem::bigint,
+ y.typinput::oid::bigint,y.typoutput::oid::bigint,y.typreceive::oid::bigint,
+ y.typsend::oid::bigint,y.typmodin::oid::bigint,y.typmodout::oid::bigint,
+ y.typrelid::bigint,
+ CASE WHEN y.oid IN (SELECT a.atttypid FROM pg_catalog.pg_attribute a JOIN targets t ON t.oid=a.attrelid WHERE a.attnum>0 AND NOT a.attisdropped) THEN y.typdefaultbin::text END,
+ CASE WHEN y.oid IN (SELECT a.atttypid FROM pg_catalog.pg_attribute a JOIN targets t ON t.oid=a.attrelid WHERE a.attnum>0 AND NOT a.attisdropped) THEN y.typdefault END
+FROM pg_catalog.pg_type y JOIN pg_catalog.pg_namespace n ON n.oid=y.typnamespace
+ORDER BY 1
+""", "oid:i schema:s name:s kind:s category:s base:i element:i input:i output:i receive:i send:i typmodin:i typmodout:i relation:i raw_default:?s default:?s", 1, 8192),
+    "casts": spec("""
+SELECT c.oid::bigint,c.castsource::bigint,c.casttarget::bigint,c.castfunc::bigint,
+ c.castcontext::text,c.castmethod::text FROM pg_catalog.pg_cast c ORDER BY 1
+""", "oid:i source:i target:i function:i context:s method:s", 1, 8192),
+    "routine_catalog": spec("""
+SELECT p.oid::bigint,n.nspname::text,p.proname::text,p.proowner::bigint,
+ l.lanname::text,p.prokind::text,p.prorettype::bigint,p.proargtypes::text,
+ p.prosupport::oid::bigint,p.prosecdef,p.provolatile::text,
+ CASE WHEN l.lanname='internal' THEN p.prosrc END
+FROM pg_catalog.pg_proc p JOIN pg_catalog.pg_namespace n ON n.oid=p.pronamespace
+ JOIN pg_catalog.pg_language l ON l.oid=p.prolang ORDER BY 1
+""", "oid:i schema:s name:s owner:i language:s kind:s return_oid:i args:s support:i definer:b volatility:s internal_source:?s", 1, 16384),
+    "relation_catalog": spec("""
+SELECT c.oid::bigint,n.nspname::text,c.relname::text,c.relkind::text,c.relispartition,
+ c.relowner::bigint,c.relpersistence::text
+FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace ORDER BY 1
+""", "oid:i schema:s name:s kind:s partition:b owner:i persistence:s", 10, 16384),
+    "enums": spec("""
+SELECT y.typname::text,e.enumsortorder::text,e.enumlabel::text
+FROM pg_catalog.pg_type y JOIN pg_catalog.pg_namespace n ON n.oid=y.typnamespace
+ JOIN pg_catalog.pg_enum e ON e.enumtypid=y.oid
+WHERE n.nspname='auth' AND y.typname IN ('factor_type','factor_status')
+ORDER BY 1,e.enumsortorder
+""", "type:s order:s label:s", 3, 100, 2),
+    "constraints": spec(TARGETS + """
+SELECT c.oid::bigint,c.conrelid::bigint,c.confrelid::bigint,
+ c.conname::text,c.contype::text,c.convalidated,c.condeferrable,c.condeferred,
+ c.conbin::text,c.conkey::text,c.confkey::text,c.confupdtype::text,c.confdeltype::text
+FROM pg_catalog.pg_constraint c
+WHERE c.conrelid IN (SELECT oid FROM targets) OR c.confrelid IN (SELECT oid FROM targets)
+ORDER BY 1
+""", "oid:i relation:i referenced:i name:s kind:s validated:b deferrable:b deferred:b raw_expression:?s columns:?s referenced_columns:?s update_action:s delete_action:s"),
+    "indexes": spec(TARGETS + """
+SELECT i.indexrelid::bigint,t.name,i.indisvalid,i.indisready,i.indisunique,
+ i.indexprs::text,i.indpred::text,i.indkey::text,i.indclass::text,i.indcollation::text
+FROM targets t JOIN pg_catalog.pg_index i ON i.indrelid=t.oid ORDER BY 1
+""", "oid:i relation:s valid:b ready:b unique:b raw_expression:?s raw_predicate:?s columns:s opclasses:s collations:s"),
+    "triggers": spec(TARGETS + """
+SELECT g.oid::bigint,t.name,g.tgname::text,g.tgfoid::bigint,g.tgenabled::text,
+ g.tgisinternal,g.tgdeferrable,g.tginitdeferred,g.tgqual::text,
+ g.tgtype::int,g.tgattr::text,pg_catalog.encode(g.tgargs,'hex'),g.tgconstrrelid::bigint,g.tgconstraint::bigint
+FROM pg_catalog.pg_trigger g JOIN targets t ON t.oid=g.tgrelid ORDER BY 1
+""", "oid:i relation:s name:s function:i enabled:s internal:b deferrable:b deferred:b raw_condition:?s type:i columns:s args:s constraint_relation:i constraint_oid:i"),
+    "rules": spec(TARGETS + """
+SELECT w.oid::bigint,t.name,w.rulename::text,w.ev_enabled::text,
+ w.ev_qual::text,w.ev_action::text,w.ev_type::text,w.is_instead
+FROM pg_catalog.pg_rewrite w JOIN targets t ON t.oid=w.ev_class ORDER BY 1
+""", "oid:i relation:s name:s enabled:s raw_condition:s raw_action:s event:s instead:b"),
+    "policies": spec(TARGETS + """
+SELECT p.oid::bigint,t.name,p.polname::text,p.polcmd::text,p.polpermissive,
+ p.polroles::text,p.polqual::text,p.polwithcheck::text
+FROM pg_catalog.pg_policy p JOIN targets t ON t.oid=p.polrelid ORDER BY 1
+""", "oid:i relation:s name:s command:s permissive:b roles:s using:?s check:?s"),
+    "routines": spec(ROUTINES + """
+SELECT p.oid::bigint,n.nspname::text,p.proname::text,p.prokind::text,
+ p.proowner::bigint,l.lanname::text,p.provolatile::text,p.prosecdef,p.proconfig::text,
+ p.prosrc,p.probin,p.prosqlbody::text,p.proargdefaults::text,p.proargtypes::text,
+ p.proallargtypes::text,p.prorettype::bigint,p.proargmodes::text,
+ p.proargnames::text,p.procost::text,p.prorows::text,p.prosupport::oid::bigint,p.protrftypes::text,p.proleakproof
+FROM routines r JOIN pg_catalog.pg_proc p ON p.oid=r.oid
+ JOIN pg_catalog.pg_namespace n ON n.oid=p.pronamespace
+ JOIN pg_catalog.pg_language l ON l.oid=p.prolang ORDER BY 1
+""", "oid:i schema:s name:s kind:s owner:i language:s volatility:s definer:b config:?s raw_source:s raw_binary:?s raw_sql_body:?s raw_defaults:?s args:s all_args:?s return_oid:i modes:?s arg_names:?s cost:s rows:s support:i transforms:?s leakproof:b", 1),
+    "event_triggers": spec("""
+SELECT e.oid::bigint,e.evtname::text,e.evtevent::text,e.evtenabled::text,
+ e.evtfoid::bigint,e.evttags::text FROM pg_catalog.pg_event_trigger e ORDER BY 1
+""", "oid:i name:s event:s enabled:s function:i tags:?s"),
+    "inheritance": spec(TARGETS + """
+SELECT i.inhrelid::bigint,i.inhparent::bigint,i.inhseqno::int,i.inhdetachpending
+FROM pg_catalog.pg_inherits i ORDER BY 1,2,3
+""", "child:i parent:i seq:i detach_pending:b", key_count=3),
+    "dependencies": spec("""
+SELECT d.classid::bigint,d.objid::bigint,d.objsubid::int,
+ d.refclassid::bigint,d.refobjid::bigint,d.refobjsubid::int,d.deptype::text
+FROM pg_catalog.pg_depend d ORDER BY 1,2,3,4,5,6,7
+""", "class:i object:i sub:i refclass:i refobject:i refsub:i kind:s", 1, 65536, 7),
+    "shared_dependencies": spec("""
+SELECT d.dbid::bigint,d.classid::bigint,d.objid::bigint,d.objsubid::int,
+ d.refclassid::bigint,d.refobjid::bigint,d.deptype::text
+FROM pg_catalog.pg_shdepend d WHERE d.dbid=0 OR d.dbid=(SELECT oid FROM pg_catalog.pg_database WHERE datname=current_database())
+ORDER BY 1,2,3,4,5,6,7
+""", "database:i class:i object:i sub:i refclass:i refobject:i kind:s", 0, 16384, 7),
+    "extensions": spec("""
+SELECT e.oid::bigint,e.extname::text,e.extversion,n.nspname::text
+FROM pg_catalog.pg_extension e JOIN pg_catalog.pg_namespace n ON n.oid=e.extnamespace ORDER BY 1
+""", "oid:i name:s version:s schema:s"),
+    "foreign_servers": spec("""
+SELECT s.oid::bigint,s.srvname::text,f.fdwname::text
+FROM pg_catalog.pg_foreign_server s JOIN pg_catalog.pg_foreign_data_wrapper f ON f.oid=s.srvfdw ORDER BY 1
+""", "oid:i name:s wrapper:s"),
+    "foreign_tables": spec("""
+SELECT f.ftrelid::bigint,f.ftserver::bigint FROM pg_catalog.pg_foreign_table f ORDER BY 1
+""", "relation:i server:i", 0, 8192),
+    "preload": spec("""
+SELECT pg_catalog.current_setting('shared_preload_libraries'),
+ pg_catalog.current_setting('session_preload_libraries'),
+ pg_catalog.current_setting('local_preload_libraries')
+""", "shared:s session:s local:s", 1, 1),
+    "publications": spec("""
+SELECT p.oid::bigint,p.pubname::text,p.puballtables,p.pubinsert,p.pubupdate,p.pubdelete,p.pubtruncate,p.pubviaroot
+FROM pg_catalog.pg_publication p ORDER BY 1
+""", "oid:i name:s all_tables:b insert:b update:b delete:b truncate:b via_root:b"),
+    "publication_relations": spec(TARGETS + """
+SELECT p.prpubid::bigint,p.prrelid::bigint,p.prattrs::text,p.prqual IS NOT NULL,
+ CASE WHEN p.prrelid IN (SELECT oid FROM targets) THEN p.prqual::text END
+FROM pg_catalog.pg_publication_rel p ORDER BY 1,2
+""", "publication:i oid:i columns:?s has_filter:b raw_filter:?s", key_count=2),
+    "publication_schemas": spec("""
+SELECT p.pnpubid::bigint,n.nspname::text FROM pg_catalog.pg_publication_namespace p
+JOIN pg_catalog.pg_namespace n ON n.oid=p.pnnspid
+ORDER BY 1,2
+""", "publication:i schema:s", key_count=2),
+    "subscriptions": spec("""
+SELECT s.oid::bigint,s.subname::text,s.subenabled FROM pg_catalog.pg_subscription s
+JOIN pg_catalog.pg_database d ON d.oid=s.subdbid WHERE d.datname=current_database() ORDER BY 1
+""", "oid:i name:s enabled:b"),
+    "target_acl": spec(TARGETS + """, raw_acl AS (
+ SELECT t.name AS relation,'table'::text AS scope,0 AS col,
+  coalesce(c.relacl,pg_catalog.acldefault('r',c.relowner)) AS acl
+ FROM targets t JOIN pg_catalog.pg_class c ON c.oid=t.oid
+ UNION ALL
+ SELECT t.name,'schema',0,coalesce(n.nspacl,pg_catalog.acldefault('n',n.nspowner))
+ FROM targets t JOIN pg_catalog.pg_namespace n ON n.oid=t.namespace_oid
+ UNION ALL
+ SELECT t.name,'column',a.attnum::int,coalesce(a.attacl,'{}'::pg_catalog.aclitem[])
+ FROM targets t JOIN pg_catalog.pg_attribute a ON a.attrelid=t.oid
+ WHERE a.attnum>0 AND NOT a.attisdropped
+)
+SELECT r.relation,r.scope,r.col,a.grantor::bigint,a.grantee::bigint,a.privilege_type,a.is_grantable
+FROM raw_acl r CROSS JOIN LATERAL pg_catalog.aclexplode(r.acl) a ORDER BY 1,2,3,4,5,6,7
+""", "relation:s scope:s column:i grantor:i grantee:i privilege:s grantable:b", 0, 32768, 6),
+    "target_acl_counts": spec(TARGETS + """
+SELECT t.name,'table'::text,0,
+ (SELECT count(*) FROM pg_catalog.aclexplode(coalesce(c.relacl,pg_catalog.acldefault('r',c.relowner))))
+FROM targets t JOIN pg_catalog.pg_class c ON c.oid=t.oid
+UNION ALL
+SELECT t.name,'schema',0,
+ (SELECT count(*) FROM pg_catalog.aclexplode(coalesce(n.nspacl,pg_catalog.acldefault('n',n.nspowner))))
+FROM targets t JOIN pg_catalog.pg_namespace n ON n.oid=t.namespace_oid
+UNION ALL
+SELECT t.name,'column',a.attnum::int,
+ (SELECT count(*) FROM pg_catalog.aclexplode(coalesce(a.attacl,'{}'::pg_catalog.aclitem[])))
+FROM targets t JOIN pg_catalog.pg_attribute a ON a.attrelid=t.oid
+WHERE a.attnum>0 AND NOT a.attisdropped ORDER BY 1,2,3
+""", "relation:s scope:s column:i count:i", 20, 4096, 3),
+    "table_rights": spec(TARGETS + """
+SELECT t.name,r.oid::bigint,pg_catalog.has_schema_privilege(r.oid,t.namespace_oid,'USAGE'),
+ pg_catalog.has_table_privilege(r.oid,t.oid,'SELECT'),
+ pg_catalog.has_table_privilege(r.oid,t.oid,'INSERT'),
+ pg_catalog.has_table_privilege(r.oid,t.oid,'UPDATE'),
+ pg_catalog.has_table_privilege(r.oid,t.oid,'DELETE'),
+ pg_catalog.has_table_privilege(r.oid,t.oid,'TRUNCATE'),
+ pg_catalog.has_table_privilege(r.oid,t.oid,'REFERENCES'),
+ pg_catalog.has_table_privilege(r.oid,t.oid,'TRIGGER')
+FROM targets t CROSS JOIN pg_catalog.pg_roles r ORDER BY 1,2
+""", "relation:s role:i usage:b select:b insert:b update:b delete:b truncate:b references:b trigger:b", 30, 8192, 2),
+    "column_rights": spec(TARGETS + """
+SELECT t.name,r.oid::bigint,a.attnum::int,
+ pg_catalog.has_column_privilege(r.oid,t.oid,a.attnum,'SELECT'),
+ pg_catalog.has_column_privilege(r.oid,t.oid,a.attnum,'INSERT'),
+ pg_catalog.has_column_privilege(r.oid,t.oid,a.attnum,'UPDATE'),
+ pg_catalog.has_column_privilege(r.oid,t.oid,a.attnum,'REFERENCES')
+FROM targets t JOIN pg_catalog.pg_attribute a ON a.attrelid=t.oid
+ CROSS JOIN pg_catalog.pg_roles r WHERE a.attnum>0 AND NOT a.attisdropped
+ ORDER BY 1,2,3
+""", "relation:s role:i column:i select:b insert:b update:b references:b", 20, 65536, 3),
+    "sequences": spec(TARGETS + """
+SELECT DISTINCT s.oid::bigint,n.nspname::text,s.relname::text,t.name,d.refobjsubid::int,
+ d.deptype::text,q.seqcache
+FROM pg_catalog.pg_class s JOIN pg_catalog.pg_namespace n ON n.oid=s.relnamespace
+ JOIN pg_catalog.pg_sequence q ON q.seqrelid=s.oid
+ JOIN pg_catalog.pg_depend d ON d.classid='pg_catalog.pg_class'::regclass
+ AND d.objid=s.oid AND d.refclassid='pg_catalog.pg_class'::regclass
+ JOIN targets t ON t.oid=d.refobjid WHERE s.relkind='S' ORDER BY 1,4,5,6
+""", "oid:i schema:s name:s relation:s column:i dependency:s cache:i", 0, 2048, 6),
+    "sequence_catalog": spec("""
+SELECT s.seqrelid::bigint,s.seqtypid::bigint,s.seqcache,s.seqcycle
+FROM pg_catalog.pg_sequence s ORDER BY 1
+""", "oid:i type:i cache:i cycle:b", 1, 8192),
+    "catalog_ids": spec("""
+SELECT c.relname::text,c.oid::bigint FROM pg_catalog.pg_class c
+ JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace
+WHERE n.nspname='pg_catalog' AND c.relname IN
+ ('pg_class','pg_proc','pg_type','pg_attrdef','pg_constraint','pg_trigger','pg_rewrite','pg_policy',
+ 'pg_event_trigger','pg_extension','pg_cast','pg_operator','pg_opclass','pg_collation','pg_language')
+ORDER BY 1
+""", "name:s oid:i", 15, 15),
+    "activity": spec("""
+SELECT coalesce(a.backend_type,'unknown'),coalesce(a.state,'unknown'),count(*)
+FROM pg_catalog.pg_stat_activity a WHERE a.datname=current_database()
+ AND a.pid<>pg_catalog.pg_backend_pid() GROUP BY 1,2 ORDER BY 1,2
+""", "backend_type:s state:s count:i", 0, 256, 2),
+})
+
+# Definition collection is intentionally limited to the exact RPC. No generic
+# expression, object-description, trigger, index, view or policy deparser is
+# available. Raw structural fields remain the only representation of those.
+DEFINITION_QUERIES = MappingProxyType({
+    "rpc_definition": spec(f"""
+WITH r AS MATERIALIZED (
+ SELECT p.oid,p.proowner,p.proconfig,coalesce(p.proacl,pg_catalog.acldefault('f',p.proowner)) AS acl,
+ pg_catalog.pg_get_functiondef(p.oid) AS definition
+ FROM pg_catalog.pg_proc p WHERE p.oid=pg_catalog.to_regprocedure('{RPC_SIGNATURE}') AND p.prokind='f'
+)
+SELECT r.oid::bigint,r.definition,{FINGERPRINT},r.proowner::bigint,r.proconfig::text,r.acl::text FROM r
+""", "oid:i definition:s fingerprint:s owner:i config:?s acl:s", 1, 1),
+})
+# Union for offline fixture inspection only; dispatch is stage-specific.
+QUERIES = MappingProxyType({**STRUCTURAL_QUERIES, **DEFINITION_QUERIES})
+
+
+PROJECT = "msyfebqblforuvohwxpr"
+HOST = f"db.{PROJECT}.supabase.co"
+LOCK = Path("/opt/hg-reviewed-runtime/requirements-live.lock")
+LOCK_SHA = "e1241b65be82b20333f796a1322d044a1fea70a54ae1fed0c4c68f8e491ed090"
+SESSION_OPTIONS = ("-c statement_timeout=35000 -c lock_timeout=3000 "
+                   "-c idle_in_transaction_session_timeout=45000 "
+                   "-c TimeZone=UTC -c DateStyle=ISO,YMD -c search_path=pg_catalog "
+                   "-c default_transaction_read_only=on")
+VERIFY_OPTIONS = SESSION_OPTIONS.replace("statement_timeout=35000", "statement_timeout=1000").replace(
+    "lock_timeout=3000", "lock_timeout=500").replace("idle_in_transaction_session_timeout=45000", "idle_in_transaction_session_timeout=3000")
+SETTINGS = """SELECT current_user,session_user,current_database(),
+ pg_catalog.current_setting('statement_timeout'),pg_catalog.current_setting('lock_timeout'),
+ pg_catalog.current_setting('idle_in_transaction_session_timeout'),
+ pg_catalog.current_setting('application_name'),pg_catalog.current_setting('TimeZone'),
+ pg_catalog.current_setting('DateStyle'),pg_catalog.current_setting('search_path'),
+ pg_catalog.current_setting('default_transaction_read_only'),
+ pg_catalog.current_setting('transaction_read_only'),
+ pg_catalog.current_setting('server_version_num')"""
+IDENTITY = """SELECT pid,backend_start,application_name FROM pg_catalog.pg_stat_activity
+ WHERE pid=pg_catalog.pg_backend_pid()"""
+TX_STATE = """SELECT pg_catalog.current_setting('transaction_read_only'),
+ pg_catalog.current_setting('transaction_isolation'), current_user, session_user"""
+BEGIN = "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY"
+ROLLBACK = "ROLLBACK"
+ABSENT = """SELECT count(*) FROM pg_catalog.pg_stat_activity
+ WHERE pid<>pg_catalog.pg_backend_pid()
+ AND (application_name=%s OR (pid=%s::integer AND backend_start=%s::timestamptz))"""
+PHASE_SECONDS = 50
+HANDSHAKE_SECONDS = 10
+STOP_GRACE = 5
+ABSENCE_SECONDS = 8
+VERIFY_PHASE_SECONDS = 18
+EVIDENCE_SECONDS = 10
+POLL_SECONDS = .25
+MAX_PACKET = 4096
+MAX_FIELD_BYTES = 128 * 1024
+MAX_EVIDENCE_BYTES = 32 * 1024 * 1024
+HEX = re.compile(r"[0-9a-f]{64}")
+TAG = re.compile(r"hg-preflight97-[0-9a-f]{32}(?:-verify)?")
+CODES = frozenset({
+    "approval_required", "unsafe_environment", "runtime_mismatch", "ca_invalid",
+    "connection_failed", "connection_mismatch", "state_mismatch", "settings_mismatch",
+    "unsupported_server", "identity_invalid", "query_not_allowed", "query_failed",
+    "result_invalid", "result_limit", "rpc_mismatch", "privilege_exposed",
+    "relation_mismatch", "contract_mismatch", "cleanup_uncertain", "backend_present",
+    "worker_timeout", "worker_protocol", "worker_failed", "evidence_failed",
+    "operator_interrupted", "credentials_unavailable", "inventory_drift",
+    "deparse_unproven", "dependency_unresolved", "privilege_incomplete",
+    "provenance_mismatch", "deadline_exceeded", "evidence_unavailable"
+})
+
+class Blocked(Exception):
+    def __init__(self, code):
+        self.code = code if code in CODES else "worker_failed"
+        super().__init__(self.code)
+
+def require(ok, code):
+    if not ok:
+        raise Blocked(code)
+
+def check_environment(env):
+    # Explicit kwargs, no DSN/fallback, no inherited libpq service/auth/TLS
+    # overrides. Reject executable/import injection variables as well.
+    forbidden = {"HG_DEV_ROLLBACK_DSN", "HG_DEV_PREFLIGHT_DSN", "LD_PRELOAD",
+                 "LD_LIBRARY_PATH", "LD_AUDIT", "PYTHONPATH", "PYTHONHOME",
+                 "SSL_CERT_FILE", "SSL_CERT_DIR", "OPENSSL_CONF", "OPENSSL_MODULES",
+                 "KRB5_CONFIG", "KRB5CCNAME"}
+    require(not any(k.startswith("PG") or k in forbidden for k in env),
+            "unsafe_environment")
+
+def check_runtime():
+    # The image identity/egress are independent operator review gates; version
+    # and lock checks alone are not attestation of image/host integrity.
+    try:
+        require(os.geteuid() == 65534 and os.getegid() == 65534
+                and platform.python_implementation() == "CPython"
+                and tuple(sys.version_info[:3]) == (3,12,16)
+                and platform.system() == "Linux" and platform.machine() == "x86_64"
+                and sys.flags.isolated, "runtime_mismatch")
+        for p, mode in ((LOCK.parent,0o755),(LOCK,0o444)):
+            st = p.lstat()
+            require(st.st_uid == st.st_gid == 0 and stat.S_IMODE(st.st_mode) == mode
+                    and (stat.S_ISDIR(st.st_mode) if p == LOCK.parent else stat.S_ISREG(st.st_mode))
+                    and not os.access(p,os.W_OK), "runtime_mismatch")
+        require(os.access("/opt",os.X_OK) and not os.access("/opt",os.W_OK)
+                and os.access(LOCK.parent,os.X_OK) and os.access(LOCK,os.R_OK)
+                and hashlib.sha256(LOCK.read_bytes()).hexdigest() == LOCK_SHA,
+                "runtime_mismatch")
+        import psycopg
+        require(psycopg.__version__ == "3.2.9" and psycopg.pq.__impl__ == "binary"
+                and psycopg.pq.version() == 170005
+                and importlib.metadata.version("psycopg") == "3.2.9"
+                and importlib.metadata.version("psycopg-binary") == "3.2.9"
+                and importlib.metadata.version("typing-extensions") == "4.15.0",
+                "runtime_mismatch")
+        return psycopg
+    except Exception:
+        raise Blocked("runtime_mismatch") from None
+
+def check_ca(path, expected):
+    try:
+        p = Path(path)
+        require(p.is_absolute() and bool(HEX.fullmatch(expected)), "ca_invalid")
+        # The trusted CA must be mounted read-only at a canonical non-symlink
+        # path with root-owned non-writable ancestors; do not permit swaps.
+        require(p.resolve(strict=True) == p, "ca_invalid")
+        for d in p.parents:
+            st = d.lstat()
+            require(stat.S_ISDIR(st.st_mode) and st.st_uid == 0
+                    and not st.st_mode & 0o022 and not os.access(d,os.W_OK), "ca_invalid")
+        st = p.lstat()
+        require(stat.S_ISREG(st.st_mode) and st.st_uid == 0
+                and not st.st_mode & 0o022 and not os.access(p,os.W_OK)
+                and 0 < st.st_size <= 1024*1024, "ca_invalid")
+        require(hashlib.sha256(p.read_bytes()).hexdigest() == expected, "ca_invalid")
+        return str(p)
+    except Exception:
+        raise Blocked("ca_invalid") from None
+
+def require_state(conn, state):
+    require(conn.autocommit is True and conn.closed is False
+            and conn.info.transaction_status == state, "state_mismatch")
+
+def one(conn, sql, state, params=None):
+    # Internal control query allowlist, with only fixed cleanup parameters.
+    require(sql in (SETTINGS, IDENTITY, TX_STATE, ABSENT), "query_not_allowed")
+    require((sql == ABSENT and isinstance(params,tuple) and len(params)==3)
+            or (sql != ABSENT and params is None), "query_not_allowed")
+    require_state(conn,state)
+    try:
+        cur = conn.execute(sql) if params is None else conn.execute(sql,params)
+        rows = cur.fetchmany(2)
+    except Exception:
+        raise Blocked("query_failed") from None
+    require_state(conn,state)
+    require(isinstance(rows,(list,tuple)) and len(rows)==1
+            and isinstance(rows[0],(list,tuple)), "result_invalid")
+    return tuple(rows[0])
+
+def check_connection(conn, tag):
+    require((conn.info.host,conn.info.port,conn.info.dbname,conn.info.user)
+            == (HOST,5432,"postgres","postgres")
+            and conn.pgconn.ssl_in_use is True, "connection_mismatch")
+    require_state(conn,0)
+    # Server version 16 is the only catalog layout covered by this draft.
+    version = conn.info.server_version
+    require(type(version) is int and 160000 <= version < 170000, "unsupported_server")
+    row = one(conn,SETTINGS,0)
+    require(row == (("postgres","postgres","postgres") +
+                    (("1s","500ms","3s") if tag.endswith("-verify") else ("35s","3s","45s")) + (tag,"UTC","ISO, YMD","pg_catalog","on","on",str(version))),
+            "settings_mismatch")
+    return version
+
+def connect(tag, password, ca, ca_sha):
+    require(bool(TAG.fullmatch(tag)) and isinstance(password,str) and bool(password),
+            "credentials_unavailable")
+    check_environment(os.environ)
+    psycopg = check_runtime()
+    rootcert = check_ca(ca,ca_sha)
+    # No user DSN. All connection parameters fixed except private password
+    # and independently fingerprinted CA. No fallback to a libpq passfile.
+    try:
+        return psycopg.connect(host=HOST,port=5432,dbname="postgres",user="postgres",
+            password=password,sslmode="verify-full",sslrootcert=rootcert,
+            sslcertmode="disable",gssencmode="disable",connect_timeout=5,
+            autocommit=True,options=VERIFY_OPTIONS if tag.endswith("-verify") else SESSION_OPTIONS,application_name=tag)
+    except Exception:
+        raise Blocked("connection_failed") from None
+
+def validate_identity(value,tag):
+    require(isinstance(value,(list,tuple)) and len(value)==3
+            and type(value[0]) is int and 0<value[0]<=2147483647
+            and isinstance(value[1],str) and len(value[1])<=40 and value[2]==tag,
+            "identity_invalid")
+    try:
+        stamp = datetime.fromisoformat(value[1])
+        require(stamp.utcoffset()==timedelta(0), "identity_invalid")
+    except Exception:
+        raise Blocked("identity_invalid") from None
+    return tuple(value)
+
+def read_identity(conn,tag):
+    row = one(conn,IDENTITY,0)
+    require(len(row)==3 and row[0]==conn.info.backend_pid and isinstance(row[1],datetime),
+            "identity_invalid")
+    return validate_identity((row[0],row[1].isoformat(),row[2]),tag)
+
+def start_readonly(conn):
+    require_state(conn,0)
+    try:
+        cur=conn.execute(BEGIN)
+    except Exception:
+        raise Blocked("query_failed") from None
+    require(cur.statusmessage=="BEGIN","state_mismatch")
+    require_state(conn,2)
+    require(one(conn,TX_STATE,2)==("on","repeatable read","postgres","postgres"),
+            "state_mismatch")
+
+def rollback(conn):
+    # Always a NEW command; do not presume an error or close acknowledged it.
+    try:
+        cur=conn.execute(ROLLBACK)
+        require(cur.statusmessage=="ROLLBACK","cleanup_uncertain")
+        require_state(conn,0)
+    except BaseException:
+        raise Blocked("cleanup_uncertain") from None
+
+def close_checked(conn):
+    try:
+        conn.close()
+        require(conn.closed is True,"cleanup_uncertain")
+    except BaseException:
+        raise Blocked("cleanup_uncertain") from None
+
+def validated_rows(rows,q):
+    require(isinstance(rows,(list,tuple)),"result_invalid")
+    require(len(rows)<=q.maximum,"result_limit")
+    require(len(rows)>=q.minimum,"result_invalid")
+    seen=set()
+    result=[]
+    for row in rows:
+        require(isinstance(row,(tuple,list)) and len(row)==len(q.fields),"result_invalid")
+        record={}
+        for (name,kind),v in zip(q.fields,row):
+            nullable=kind.startswith("?")
+            typ={"s":str,"b":bool,"i":int}[kind[-1]]
+            require((v is None and nullable) or type(v) is typ,"result_invalid")
+            if type(v) is str:
+                require(len(v.encode("utf-8"))<=MAX_FIELD_BYTES,"result_limit")
+            if type(v) is int:
+                require(0<=v<=9223372036854775807,"result_invalid")
+            record[name]=v
+        key=tuple(row[:q.key_count])
+        require(None not in key and key not in seen,"result_invalid")
+        seen.add(key)
+        result.append(record)
+    return result
+
+def query_metadata(conn,key,*,definition_gate=None):
+    registry=STRUCTURAL_QUERIES if definition_gate is None else DEFINITION_QUERIES
+    require(type(key) is str and key in registry,"query_not_allowed")
+    if definition_gate is not None:
+        require(type(definition_gate) is DefinitionGate and definition_gate.connection_id==id(conn), "deparse_unproven")
+    require_state(conn,2)
+    require(one(conn,TX_STATE,2)==("on","repeatable read","postgres","postgres"),
+            "state_mismatch")
+    q=registry[key]
+    try:
+        rows=conn.execute(q.sql).fetchmany(q.maximum+1)
+    except Exception:
+        raise Blocked("query_failed") from None
+    require_state(conn,2)
+    return validated_rows(rows,q)
+
+REQUIRED_COLUMNS = {
+    "auth.users": "id aud role email email_confirmed_at created_at updated_at",
+    "auth.sessions": "id user_id created_at updated_at not_after",
+    "auth.mfa_factors": "id user_id factor_type status created_at updated_at",
+    "app_private.member_role_grants": "user_id role",
+    "app_private.member_permission_overrides": "user_id permission_key effect changed_by changed_at reason",
+    "app_private.member_permission_revisions": "user_id revision updated_at",
+    "app_private.permission_audit_events": "id request_id actor_user_id target_user_id operation outcome before_state after_state reason recorded_at",
+    "app_private.permission_catalog": "permission_key category display_label help_text academy_scoped assignable feature_available created_at",
+    "app_private.role_permission_defaults": "role permission_key",
+    "public.member_profiles": "user_id display_name updated_at",
+}
+
+EXPECTED_ROLES = frozenset(("postgres","anon","authenticated","authenticator","service_role"))
+PROHIBITED = ("anon","authenticated")
+CATALOG_CLASSES = frozenset(("pg_class","pg_proc","pg_type","pg_attrdef","pg_constraint",
+    "pg_trigger","pg_rewrite","pg_policy","pg_event_trigger","pg_extension","pg_cast",
+    "pg_operator","pg_opclass","pg_collation","pg_language"))
+# These exact builtin OIDs/types are the only accepted RPC declaration types.
+ARG_OIDS = (2950,25,25,25,25,20,25)
+BUILTIN_TYPES = {2950:("uuid","uuid_in","uuid_out"),25:("text","textin","textout"),
+                 20:("int8","int8in","int8out"),3802:("jsonb","jsonb_in","jsonb_out")}
+# Strictly recognize NULL CONST serialized nodes, never parse arbitrary
+# PostgreSQL node trees into executable expressions. Any unrecognized
+# representation (including a non-NULL default) is a hard stop for deparse.
+NULL_CONST = re.compile(r"\{CONST :consttype (20|25) :consttypmod -1 :constcollid (0|100)"
+                        r" :constlen (8|-1) :constbyval (true|false) :constisnull true"
+                        r" :location -?[0-9]+ :constvalue <>\}")
+
+def canon(value):
+    return json.dumps(value,ensure_ascii=False,allow_nan=False,sort_keys=True,separators=(",",":")).encode()
+
+def sha(value):
+    return hashlib.sha256(canon(value)).hexdigest()
+
+def query_digest():
+    return sha({k:{"sql":q.sql,"fields":q.fields,"min":q.minimum,"max":q.maximum,"key":q.key_count}
+                for k,q in QUERIES.items()})
+
+def inventory_digest(data):
+    # Activity is intentionally not stable across independent sessions; a
+    # fresh quiet-window review is separate from structural equality.
+    return sha({k:v for k,v in data.items() if k!="activity"})
+
+def closure(start,edges):
+    seen=set(start)
+    todo=list(seen)
+    while todo:
+        for nxt in edges.get(todo.pop(),()):
+            if nxt not in seen:
+                seen.add(nxt)
+                todo.append(nxt)
+    return seen
+
+def privilege_analysis(data):
+    rpc=data["rpc"][0]
+    roles={r["name"]:r for r in data["roles"]}
+    role_by_id={r["oid"]:r for r in data["roles"]}
+    role_ids=set(role_by_id)
+    require(len(roles)==len(role_by_id)==len(data["roles"])
+            and EXPECTED_ROLES|{rpc["owner"],"pg_database_owner","pg_read_all_data","pg_write_all_data"}<=roles.keys()
+            and roles[rpc["owner"]]["oid"]==rpc["owner_oid"]
+            and rpc["schema_owner"] in role_ids,"privilege_incomplete")
+    require(len(data["rpc_acl"])==rpc["acl_count"] and
+            len(data["schema_acl"])==rpc["schema_acl_count"],"privilege_incomplete")
+    for key,legal in (("rpc_acl",{"EXECUTE"}),("schema_acl",{"USAGE","CREATE"})):
+        require(all(a["grantor"] in role_ids and a["grantee"] in role_ids|{0}
+                    and a["privilege"] in legal for a in data[key]),"privilege_incomplete")
+    exec_grants={a["grantee"] for a in data["rpc_acl"] if a["privilege"]=="EXECUTE"}
+    usage_grants={a["grantee"] for a in data["schema_acl"] if a["privilege"]=="USAGE"}
+    create_grants={a["grantee"] for a in data["schema_acl"] if a["privilege"]=="CREATE"}
+    exec_options={a["grantee"] for a in data["rpc_acl"] if a["grantable"]}
+    usage_options={a["grantee"] for a in data["schema_acl"] if a["privilege"]=="USAGE" and a["grantable"]}
+    create_options={a["grantee"] for a in data["schema_acl"] if a["privilege"]=="CREATE" and a["grantable"]}
+    require(0 not in exec_options|usage_options|create_options,"privilege_incomplete")
+    require(0 not in exec_grants and not rpc["public_execute"],"privilege_exposed")
+    require(all({m["role"],m["member"],m["grantor"]}<=role_ids for m in data["memberships"]),
+            "privilege_incomplete")
+    inherit,sets,admin={},{},{}
+    for m in data["memberships"]:
+        if m["inherit"]: inherit.setdefault(m["member"],set()).add(m["role"])
+        if m["set_role"]: sets.setdefault(m["member"],set()).add(m["role"])
+        if m["admin"]: admin.setdefault(m["member"],set()).add(m["role"])
+    db_owner=data["database"][0]["owner"]
+    require(db_owner in role_ids,"privilege_incomplete")
+    implicit=roles["pg_database_owner"]["oid"]
+    inherit.setdefault(db_owner,set()).add(implicit)
+    sets.setdefault(db_owner,set()).add(implicit)
+    # PostgreSQL 16 membership-edge INHERIT/SET flags (not only rolinherit).
+    # Superuser attributes are not inherited. Owner ability to regrant is
+    # reported separately, not assumed to imply current ordinary EXECUTE.
+    result={}
+    for oid,r in role_by_id.items():
+        inherited=closure({oid},inherit)
+        effective_exec=r["super"] or bool(inherited&exec_grants) or 0 in exec_grants
+        effective_usage=r["super"] or bool(inherited&usage_grants) or 0 in usage_grants or any(
+            roles[name]["oid"] in inherited for name in ("pg_read_all_data","pg_write_all_data"))
+        effective_create=r["super"] or bool(inherited&create_grants) or 0 in create_grants
+        # Object owners implicitly have grant options, including inherited
+        # owner membership; ordinary owner EXECUTE may still be revoked.
+        effective_grant=r["super"] or rpc["owner_oid"] in inherited or bool(inherited&exec_options)
+        usage_grant=r["super"] or rpc["schema_owner"] in inherited or bool(inherited&usage_options)
+        create_grant=r["super"] or rpc["schema_owner"] in inherited or bool(inherited&create_options)
+        require((effective_exec,effective_usage,effective_grant,usage_grant,effective_create,create_grant)==
+                (r["rpc_execute"],r["schema_usage"],r["rpc_grant"],r["schema_usage_grant"],
+                 r["schema_create"],r["schema_create_grant"]),"privilege_incomplete")
+        result[oid]={"role":r["name"],"login":r["login"],"superuser":r["super"],
+                     "owner":oid==rpc["owner_oid"],"schema_owner":oid==rpc["schema_owner"],
+                     "inherited_roles":sorted(inherited),"inherits_owner":rpc["owner_oid"] in inherited,
+                     "execute_grant_sources":sorted(inherited&exec_grants),
+                     "schema_grant_sources":sorted(inherited&usage_grants),
+                     "public_schema_usage":0 in usage_grants,"effective_execute":effective_exec,
+                     "effective_schema_usage":effective_usage,"effective_execute_grant":effective_grant,
+                     "effective_schema_usage_grant":usage_grant, "effective_schema_create":effective_create,
+                     "effective_schema_create_grant":create_grant}
+    for oid,r in role_by_id.items():
+        # Superuser may SET ROLE to any role. Record SET+INHERIT combinations
+        # (including schema usage on the resulting identity), not just direct ACL.
+        reachable=role_ids if r["super"] else closure({oid},sets)
+        result[oid]["set_reachable_roles"]=sorted(reachable)
+        result[oid]["set_execute_roles"]=sorted(x for x in reachable if result[x]["effective_execute"])
+        result[oid]["set_execute_grant_roles"]=sorted(x for x in reachable if result[x]["effective_execute_grant"])
+        result[oid]["set_callable_roles"]=sorted(x for x in reachable
+            if result[x]["effective_execute"] and result[x]["effective_schema_usage"])
+        result[oid]["set_owner_or_superuser_roles"]=sorted(x for x in reachable
+            if result[x]["inherits_owner"] or result[x]["superuser"])
+        result[oid]["admin_option_roles"]=sorted(set().union(*(admin.get(x,set()) for x in reachable)))
+        result[oid]["implicit_database_owner_role"]=implicit if oid==db_owner else None
+    for name in PROHIBITED:
+        r=roles[name]
+        a=result[r["oid"]]
+        require(not a["set_execute_roles"] and not a["set_execute_grant_roles"] and not a["set_owner_or_superuser_roles"]
+                and not a["admin_option_roles"] and not r["create_role"] and not r["super"]
+                and not r["replication"] and not r["bypass_rls"]
+                and not rpc[name+"_execute"], "privilege_exposed")
+    # Any privileged platform/custom role remains pending explicit review.
+    return [dict(oid=k,**result[k]) for k in sorted(result)]
+
+TABLE_PRIVS=("select","insert","update","delete","truncate","references","trigger")
+COLUMN_PRIVS=("select","insert","update","references")
+def reconcile_target_rights(data,privileges):
+    roles={r["oid"]:r for r in data["roles"]}
+    names={r["name"]:r["oid"] for r in data["roles"]}
+    inherited={r["oid"]:set(r["inherited_roles"]) for r in privileges}
+    expected={(t,k,0) for t in TABLES for k in ("table","schema")}
+    expected|={(c["relation"],"column",c["number"]) for c in data["columns"]}
+    counts={(r["relation"],r["scope"],r["column"]):r["count"] for r in data["target_acl_counts"]}
+    require(set(counts)==expected and all(r["schema_owner"] in roles for r in data["relations"]),
+            "privilege_incomplete")
+    grants={}; actual={}
+    for row in data["target_acl"]:
+        key=(row["relation"],row["scope"],row["column"])
+        priv=row["privilege"].lower()
+        allowed={"table":TABLE_PRIVS,"column":COLUMN_PRIVS,"schema":("usage","create")}.get(row["scope"],())
+        require(key in expected and priv in allowed and row["grantor"] in roles
+                and row["grantee"] in set(roles)|{0},"privilege_incomplete")
+        actual[key]=actual.get(key,0)+1
+        grants.setdefault((*key,priv),set()).add(row["grantee"])
+    require(all(actual.get(k,0)==n for k,n in counts.items()),"privilege_incomplete")
+    def has(oid,key,priv):
+        if roles[oid]["super"]: return True
+        rset=inherited[oid]
+        if key[1]=="table":
+            if priv=="select" and names.get("pg_read_all_data") in rset: return True
+            if priv in ("insert","update","delete") and names.get("pg_write_all_data") in rset: return True
+        if key[1]=="schema" and priv=="usage" and any(names.get(x) in rset for x in ("pg_read_all_data","pg_write_all_data")):
+            return True
+        g=grants.get((*key,priv),set())
+        return 0 in g or bool(g&rset)
+    for r in data["table_rights"]:
+        t,oid=r["relation"],r["role"]
+        require(r["usage"]==has(oid,(t,"schema",0),"usage") and
+                all(r[k]==has(oid,(t,"table",0),k) for k in TABLE_PRIVS),"privilege_incomplete")
+    for r in data["column_rights"]:
+        t,oid,number=r["relation"],r["role"],r["column"]
+        require(all(r[k]==(has(oid,(t,"table",0),k) or has(oid,(t,"column",number),k))
+                    for k in COLUMN_PRIVS),"privilege_incomplete")
+    return {"normalized_target_acl_entries":len(data["target_acl"]),
+            "reconciled_target_acl_scopes":len(counts),"effective_table_rows":len(data["table_rights"]),
+            "effective_column_rows":len(data["column_rights"]),
+            "set_role_paths":"join role reachability with all-principal effective rights; RLS and application authorization require separate review"}
+
+def dependency_analysis(data):
+    catalog={r["name"]:r["oid"] for r in data["catalog_ids"]}
+    require(set(catalog)==CATALOG_CLASSES and len(set(catalog.values()))==len(catalog),
+            "dependency_unresolved")
+    targets={r["oid"] for r in data["relations"]}
+    relation_meta={r["oid"]:r for r in data["relation_catalog"]}
+    types={r["oid"]:r for r in data["types"]}
+    routines={r["oid"]:r for r in data["routine_catalog"]}
+    require(targets<=relation_meta.keys(),"dependency_unresolved")
+    require(all(c["type_oid"] in types for c in data["columns"]),"dependency_unresolved")
+    require(all({x["source"],x["target"]}<=types.keys() and
+                (x["function"]==0 or x["function"] in routines) for x in data["casts"]),
+            "dependency_unresolved")
+    # Generic graph from the complete bounded OID-edge inventory. Start with
+    # scoped relations, routines, attached objects, column types and event
+    # triggers; expand outgoing edges recursively and direct incoming edges
+    # (including dependencies of those incoming objects). Unknown objects
+    # stay named as OID pairs, never deparsed.
+    anchors={(catalog["pg_class"],x) for x in targets}
+    for key,klass in (("routines","pg_proc"),("constraints","pg_constraint"),("indexes","pg_class"),
+                       ("triggers","pg_trigger"),("rules","pg_rewrite"),("policies","pg_policy"),
+                       ("event_triggers","pg_event_trigger")):
+        anchors.update((catalog[klass],r["oid"]) for r in data[key])
+    anchors.update((catalog["pg_type"],x["type_oid"]) for x in data["columns"])
+    anchors.update((catalog["pg_attrdef"],x["default_oid"]) for x in data["columns"] if x["default_oid"])
+    graph,incoming={},{}
+    for row in data["dependencies"]:
+        src=(row["class"],row["object"]); dst=(row["refclass"],row["refobject"])
+        graph.setdefault(src,set()).add(dst)
+        incoming.setdefault(dst,set()).add(src)
+    # PostgreSQL does not always record pinned built-in dependencies. Expand
+    # explicit type I/O, element/base/composite and routine return/arg/support.
+    for oid,t in types.items():
+        key=(catalog["pg_type"],oid)
+        for field,klass in (("base","pg_type"),("element","pg_type"),("relation","pg_class"),
+            ("input","pg_proc"),("output","pg_proc"),("receive","pg_proc"),("send","pg_proc"),
+            ("typmodin","pg_proc"),("typmodout","pg_proc")):
+            if t[field]: graph.setdefault(key,set()).add((catalog[klass],t[field]))
+    for oid,r in routines.items():
+        args=r["args"].split()
+        require(all(x.isascii() and x.isdigit() for x in args),"dependency_unresolved")
+        key=(catalog["pg_proc"],oid)
+        for t in [r["return_oid"],*(int(x) for x in args)]:
+            graph.setdefault(key,set()).add((catalog["pg_type"],t))
+        if r["support"]: graph.setdefault(key,set()).add((catalog["pg_proc"],r["support"]))
+    direct_incoming=set().union(*(incoming.get(x,set()) for x in anchors))
+    reachable=closure(anchors|direct_incoming,graph)
+    rel_ids={o for c,o in reachable if c==catalog["pg_class"]}
+    type_ids={o for c,o in reachable if c==catalog["pg_type"]}
+    proc_ids={o for c,o in reachable if c==catalog["pg_proc"]}
+    require(rel_ids<=relation_meta.keys() and type_ids<=types.keys() and proc_ids<=routines.keys(),
+            "dependency_unresolved")
+    # Unexpected partition/inheritance and foreign relations require a new
+    # reviewed scope; they are not silently treated as ordinary heap tables.
+    require(not any(x["partition"] or x["kind"] in ("f","p") for x in data["relations"])
+            and not any(x["child"] in targets or x["parent"] in targets for x in data["inheritance"])
+            and not any(relation_meta[x]["kind"] in ("f","p","I") or relation_meta[x]["partition"] for x in rel_ids),
+            "relation_mismatch")
+    foreign={x["relation"]:x["server"] for x in data["foreign_tables"]}
+    require(all(x in relation_meta and relation_meta[x]["kind"]=="f" for x in foreign)
+            and {o for o,v in relation_meta.items() if v["kind"]=="f"}==set(foreign)
+            and set(foreign.values())<={x["oid"] for x in data["foreign_servers"]},
+            "dependency_unresolved")
+    seq_ids={r["oid"] for r in data["sequence_catalog"]}
+    require(seq_ids=={o for o,r in relation_meta.items() if r["kind"]=="S"}
+            and {x["oid"] for x in data["sequences"]}<=seq_ids,"dependency_unresolved")
+    pub_ids={r["oid"] for r in data["publications"]}
+    require(all(x["publication"] in pub_ids and x["oid"] in relation_meta for x in data["publication_relations"])
+            and all(x["publication"] in pub_ids for x in data["publication_schemas"]),
+            "dependency_unresolved")
+    # OIDs outside known relation/type/routine sets are carried as raw pairs
+    # for review, not claimed resolved. Dynamic SQL/PL bodies, extension hooks,
+    # jobs/webhooks and external effects are inherently not proved by pg_depend.
+    return {"status":"INVENTORY_ONLY_NOT_SIDE_EFFECT_CLEARANCE",
+            "reachable_oid_pairs":sorted(reachable),
+            "adjacent_incoming_oid_pairs":sorted(direct_incoming),
+            "additional_relations":sorted(rel_ids-targets),
+            "additional_routines":sorted(proc_ids-{x["oid"] for x in data["routines"]}),
+            "reachable_types":sorted(type_ids),"referenced_sequences":sorted(rel_ids&seq_ids),
+            "owned_sequences":sorted({x["oid"] for x in data["sequences"]}),
+            "unclassified_oid_pairs":sorted((c,o) for c,o in reachable
+                if c not in (catalog["pg_class"],catalog["pg_proc"],catalog["pg_type"])),
+            "outstanding":["dynamic_sql_and_wrapper_paths","foreign_keys_and_additional_relation_triggers",
+                           "custom_types_casts_and_extension_hooks","jobs_webhooks_external_effects",
+                           "publication_and_subscription_effects","quiet_window_independent_attestation",
+                           "seed_data_and_migration_integrity","nonrollbackable_sequence_advances"]}
+
+def review_contract(data):
+    require(set(data)==set(STRUCTURAL_QUERIES),"contract_mismatch")
+    counts=data["graph_counts"][0]
+    require(all(counts[k]==len(data[k]) for k in counts),"dependency_unresolved")
+    rpc=data["rpc"][0]
+    require(rpc["language"]=="plpgsql" and rpc["return_oid"]==3802
+            and rpc["kind"]=="f" and rpc["volatility"]=="v" and rpc["definer"] is True
+            and rpc["set_return"] is False and rpc["nargs"]==7
+            and rpc["defaults"]==5 and rpc["strict"] is False and rpc["parallel"]=="u"
+            and rpc["empty_search_path"] is True and rpc["args"]==" ".join(map(str,ARG_OIDS))
+            and rpc["all_args"] is None and rpc["modes"] is None and rpc["sql_body"] is None
+            and rpc["transforms"] is None and rpc["support"]==0 and not rpc["leakproof"],
+            "rpc_mismatch")
+    require(not any(rpc[k] for k in ("anon_execute","authenticated_execute","public_execute")),
+            "privilege_exposed")
+    privileges=privilege_analysis(data)
+    role_ids={r["oid"] for r in data["roles"]}
+    require({r["name"] for r in data["relations"]}==set(TABLES)
+            and all(r["kind"]=="r" and r["persistence"]=="p"
+                    and not r["partition"] and r["owner"] in role_ids for r in data["relations"]),
+            "relation_mismatch")
+    cols={(c["relation"],c["name"]):c for c in data["columns"]}
+    require(all((t,c) in cols for t,n in REQUIRED_COLUMNS.items() for c in n.split()),
+            "contract_mismatch")
+    audit_id=cols[("app_private.permission_audit_events","id")]
+    require(audit_id["identity"]=="a" and audit_id["type_oid"]==20
+            and cols[("app_private.member_permission_revisions","revision")]["type_oid"]==20,
+            "contract_mismatch")
+    require(any(x["relation"]=="app_private.permission_audit_events"
+                and x["column"]==audit_id["number"] and x["dependency"]=="i"
+                for x in data["sequences"]),"contract_mismatch")
+    enums={(e["type"],e["label"]) for e in data["enums"]}
+    require({("factor_type","totp"),("factor_status","verified"),("factor_status","unverified")}<=enums,
+            "contract_mismatch")
+    require({(r["relation"],r["role"]) for r in data["table_rights"]}
+            =={(t,r) for t in TABLES for r in role_ids},"privilege_incomplete")
+    require({(r["relation"],r["role"],r["column"]) for r in data["column_rights"]}
+            =={(c["relation"],r,c["number"]) for c in data["columns"] for r in role_ids},
+            "privilege_incomplete")
+    routine_ids={r["oid"] for r in data["routines"]}
+    require(rpc["oid"] in routine_ids and {("auth","uid"),("auth","jwt")}<=
+            {(r["schema"],r["name"]) for r in data["routines"]}
+            and all(x["function"] in routine_ids for x in data["triggers"]+data["event_triggers"]),
+            "contract_mismatch")
+    rpc_record=next(r for r in data["routines"] if r["oid"]==rpc["oid"])
+    require(rpc_record["owner"]==rpc["owner_oid"] and rpc_record["raw_defaults"]==rpc["raw_defaults"]
+            and rpc_record["args"]==rpc["args"] and rpc_record["raw_sql_body"] is None
+            and rpc_record["schema"]=="public" and rpc_record["name"]=="hg_admin_change_authorization"
+            and rpc_record["language"]=="plpgsql" and rpc_record["return_oid"]==3802
+            and rpc_record["raw_binary"] is None and rpc_record["definer"]==rpc["definer"]
+            and rpc_record["volatility"]==rpc["volatility"] and rpc_record["kind"]==rpc["kind"]
+            and rpc_record["config"]==rpc["config"]
+            and all(rpc_record[k]==rpc[k] for k in ("arg_names","cost","rows","support","transforms","leakproof")), "rpc_mismatch")
+    routine_meta={r["oid"]:r for r in data["routine_catalog"]}
+    require(all(r["oid"] in routine_meta and all(r[k]==routine_meta[r["oid"]][k]
+            for k in ("schema","name","kind","owner","language","return_oid","args","support","definer","volatility"))
+                for r in data["routines"]),"dependency_unresolved")
+    return {"privileges":privileges,"target_rights":reconcile_target_rights(data,privileges),
+            "dependencies":dependency_analysis(data)}
+
+@dataclass(frozen=True)
+class DefinitionGate:
+    # Internal capability only constructed after re-collecting the matching
+    # snapshot, validating expected types and verifying independent approval.
+    digest: str
+    connection_id: int
+
+def approve_definition(data,approved_digest,approved):
+    require(approved is True and bool(HEX.fullmatch(approved_digest or "")),"approval_required")
+    require(inventory_digest(data)==approved_digest,"inventory_drift")
+    review_contract(data)
+    rpc=data["rpc"][0]
+    # Require the exact restricted five NULL defaults and no SQL-body AST.
+    text=rpc["raw_defaults"] or ""
+    matches=list(NULL_CONST.finditer(text))
+    expected=[("25","100","-1","false")]*3+[("20","0","8","true"),("25","100","-1","false")]
+    require(text=="("+" ".join(m.group(0) for m in matches)+")"
+            and [m.groups() for m in matches]==expected,"deparse_unproven")
+    types={t["oid"]:t for t in data["types"]}
+    routines={r["oid"]:r for r in data["routine_catalog"]}
+    for oid,(name,in_name,out_name) in BUILTIN_TYPES.items():
+        t=types.get(oid,{})
+        require(t.get("schema")=="pg_catalog" and t.get("name")==name and t.get("kind")=="b"
+                and not any(t.get(k,1) for k in ("base","element","relation","typmodin","typmodout")),
+                "deparse_unproven")
+        for field,expected_name in (("input",in_name),("output",out_name)):
+            r=routines.get(t[field],{})
+            require(r.get("schema")=="pg_catalog" and r.get("name")==expected_name
+                    and r.get("language")=="internal" and r.get("internal_source")==expected_name
+                    and r.get("kind")=="f" and not r.get("definer",True) and r.get("support")==0,
+                    "deparse_unproven")
+    # PostgreSQL server/plugin safety, exact RPC body/ACL and reviewed privileged
+    # principals cannot be established from catalogs alone. Separate explicit
+    # operator approval of all of these is mandatory; no automatic promotion.
+    return approved_digest
+
+def collect_catalogs(conn,*,stage="structural",approved_digest=None,approved=False):
+    require(stage in ("structural","definition"),"approval_required")
+    data={}
+    total=0
+    for key in STRUCTURAL_QUERIES:
+        data[key]=query_metadata(conn,key)
+        total+=len(canon(data[key]))
+        require(total<=MAX_EVIDENCE_BYTES-65536,"result_limit")
+        if key=="rpc":
+            require(not any(data[key][0][k] for k in ("anon_execute","authenticated_execute","public_execute")),
+                    "privilege_exposed")
+    analysis=review_contract(data)
+    definition=None
+    if stage=="definition":
+        gate=DefinitionGate(approve_definition(data,approved_digest,approved),id(conn))
+        definition=query_metadata(conn,"rpc_definition",definition_gate=gate)[0]
+        require(definition["oid"]==data["rpc"][0]["oid"] and bool(HEX.fullmatch(definition["fingerprint"]))
+                and definition["owner"]==data["rpc"][0]["owner_oid"] and definition["config"]==data["rpc"][0]["config"]
+                and definition["acl"]==data["rpc"][0]["raw_acl"],"rpc_mismatch")
+    return {"catalogs":data,"analysis":analysis,"inventory_sha256":inventory_digest(data),
+            "definition":definition}
+
+def verify_absence(conn,tag,identity,*,clock=time.monotonic,sleep=time.sleep):
+    # Every observation is fresh, read-only, with a dedicated 1s statement
+    # timeout and 500ms lock timeout. Never accept tag-only absence.
+    pid,stamp,_=validate_identity(identity,tag)
+    deadline=clock()+ABSENCE_SECONDS
+    while clock()<deadline:
+        primary=None
+        cleanup=None
+        try:
+            start_readonly(conn)
+            require(clock()<deadline,"deadline_exceeded")
+            row=one(conn,ABSENT,2,(tag,pid,stamp))
+            require(clock()<deadline,"deadline_exceeded")
+            require(len(row)==1 and type(row[0]) is int and row[0]>=0,"result_invalid")
+        except BaseException as exc:
+            primary=exc
+        finally:
+            try: rollback(conn)
+            except BaseException as exc: cleanup=exc
+        if primary is not None:
+            if cleanup is not None:
+                raise PhaseFailure(code_of(primary),["cleanup_uncertain"]) from None
+            raise primary
+        if cleanup is not None: raise cleanup
+        require(clock()<=deadline,"deadline_exceeded")
+        if row[0]==0: return
+        sleep(min(POLL_SECONDS,max(0,deadline-clock())))
+    raise Blocked("backend_present")
+
+# Linux fd-anchored private evidence storage. No untrusted path traversal,
+# inherited shared directory, symlink, FIFO, cross-device run directory or
+# unsupported filesystem. The independently reviewed local mount is still
+# required; filesystem type is not an attestation of underlying storage.
+DIR_FLAGS=os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW|os.O_CLOEXEC
+LOCAL_FS=frozenset((0xEF53,0x58465342,0x9123683E,0x794C7630,0x01021994))
+RUN_ID=re.compile(r"hg-preflight97-[0-9a-f]{32}")
+EVIDENCE_NAMES=frozenset(("metadata.private.json","status.json"))
+BASE_IMAGE="sha256:139b4d7d7a59d354cc889099e972f4b3e1652b71ee03209024e74c76660d8ac7"
+SQL_ARTIFACT_SHA="e9bb20ac49221123c344321bf2634936ac9135b93ed023b1e4b866ec717921f6"
+GIT_SHA=re.compile(r"[0-9a-f]{40}")
+
+def local_fs(fd):
+    # Linux x86_64 (enforced runtime), f_type is the first native long.
+    buf=(ctypes.c_long*32)()
+    libc=ctypes.CDLL(None,use_errno=True)
+    require(libc.fstatfs(fd,ctypes.byref(buf))==0 and (buf[0]&0xffffffff) in LOCAL_FS,
+            "evidence_failed")
+
+def check_dir(fd,*,private=False):
+    st=os.fstat(fd)
+    require(stat.S_ISDIR(st.st_mode) and st.st_uid in (0,os.geteuid())
+            and not (st.st_mode&0o022),"evidence_failed")
+    if private:
+        require(st.st_uid==os.geteuid() and stat.S_IMODE(st.st_mode)==0o700,"evidence_failed")
+        local_fs(fd)
+    return st
+
+def evidence_root(root):
+    fd=None
+    try:
+        p=Path(root)
+        require(p.is_absolute() and str(p)==root and root!="/" and ".." not in p.parts,
+                "evidence_failed")
+        fd=os.open("/",DIR_FLAGS)
+        check_dir(fd)
+        for part in p.parts[1:]:
+            nxt=os.open(part,DIR_FLAGS,dir_fd=fd)
+            os.close(fd); fd=nxt
+            check_dir(fd)
+        check_dir(fd,private=True)
+        return fd
+    except BaseException:
+        if fd is not None: os.close(fd)
+        raise Blocked("evidence_failed") from None
+
+def run_folder(rootfd,run_id,*,create=False):
+    fd=None
+    try:
+        require(type(run_id) is str and bool(RUN_ID.fullmatch(run_id)),"evidence_failed")
+        root=check_dir(rootfd,private=True)
+        if create:
+            os.mkdir(run_id,0o700,dir_fd=rootfd)
+        fd=os.open(run_id,DIR_FLAGS,dir_fd=rootfd)
+        st=check_dir(fd,private=True)
+        require(st.st_dev==root.st_dev,"evidence_failed")
+        return fd
+    except BaseException:
+        if fd is not None: os.close(fd)
+        raise Blocked("evidence_failed") from None
+
+def private_write(fd,name,payload):
+    try:
+        require(name in EVIDENCE_NAMES,"evidence_failed")
+        check_dir(fd,private=True)
+        raw=canon(payload)
+        require(len(raw)<=MAX_EVIDENCE_BYTES,"result_limit")
+        filefd=os.open(name,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW|os.O_NONBLOCK|os.O_CLOEXEC,
+                       0o600,dir_fd=fd)
+        with os.fdopen(filefd,"wb") as f:
+            st=os.fstat(f.fileno())
+            require(stat.S_ISREG(st.st_mode) and st.st_uid==os.geteuid() and
+                    stat.S_IMODE(st.st_mode)==0o600 and st.st_nlink==1,"evidence_failed")
+            f.write(raw); f.flush(); os.fsync(f.fileno())
+        os.fsync(fd)
+        return hashlib.sha256(raw).hexdigest()
+    except Blocked: raise
+    except BaseException: raise Blocked("evidence_failed") from None
+
+def private_read(fd,name):
+    try:
+        require(name in EVIDENCE_NAMES,"evidence_failed")
+        check_dir(fd,private=True)
+        filefd=os.open(name,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK|os.O_CLOEXEC,dir_fd=fd)
+        with os.fdopen(filefd,"rb") as f:
+            st=os.fstat(f.fileno())
+            require(stat.S_ISREG(st.st_mode) and st.st_uid==os.geteuid()
+                    and stat.S_IMODE(st.st_mode)==0o600 and st.st_nlink==1
+                    and 0<st.st_size<=MAX_EVIDENCE_BYTES,"evidence_failed")
+            raw=f.read(MAX_EVIDENCE_BYTES+1)
+            after=os.fstat(f.fileno())
+            require(len(raw)==st.st_size and (st.st_size,st.st_mtime_ns,st.st_ctime_ns)==
+                    (after.st_size,after.st_mtime_ns,after.st_ctime_ns),"evidence_failed")
+        return raw
+    except Blocked: raise
+    except BaseException: raise Blocked("evidence_failed") from None
+
+def read_private_digest(fd,name="metadata.private.json"):
+    return hashlib.sha256(private_read(fd,name)).hexdigest()
+
+def source_digest():
+    return hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
+
+def provenance(commit,source_sha,image_digest,ca_sha):
+    require(type(commit) is str and bool(GIT_SHA.fullmatch(commit))
+            and type(source_sha) is str and bool(HEX.fullmatch(source_sha))
+            and source_digest()==source_sha and type(image_digest) is str
+            and bool(re.fullmatch("sha256:[0-9a-f]{64}",image_digest))
+            and bool(HEX.fullmatch(ca_sha or "")),"provenance_mismatch")
+    return {"reviewed_commit":commit,"source_sha256":source_sha,"query_inventory_sha256":query_digest(),
+            "authorization_sql_sha256":SQL_ARTIFACT_SHA,"runtime_lock_sha256":LOCK_SHA,
+            "pinned_base_image":BASE_IMAGE,"operator_reviewed_runtime_image":image_digest,
+            "ca_sha256":ca_sha,"expected_python":"3.12.16","expected_psycopg":"3.2.9",
+            "expected_libpq":170005,"expected_typing_extensions":"4.15.0",
+            "operator_confirmations":["independently_reviewed_runtime_and_egress","quiet_window",
+                                      "trusted_local_private_storage","independent_pg_catalog_and_server_hook_baseline"],
+            "operator_confirmations_are_not_attestation":True}
+
+def validate_prior(fd,run_id,approved_inventory,approved_metadata,approved_status,prov):
+    try:
+        require(bool(HEX.fullmatch(approved_inventory or "")) and
+                bool(HEX.fullmatch(approved_metadata or "")) and bool(HEX.fullmatch(approved_status or "")),"approval_required")
+        raw=private_read(fd,"metadata.private.json")
+        require(hashlib.sha256(raw).hexdigest()==approved_metadata,"inventory_drift")
+        meta=json.loads(raw)
+        status_raw=private_read(fd,"status.json")
+        require(hashlib.sha256(status_raw).hexdigest()==approved_status,"inventory_drift")
+        status=json.loads(status_raw)
+        require(meta["run_id"]==status["run_id"]==run_id and meta["stage"]==status["stage"]=="structural"
+                and meta["provenance"]==status["provenance"]==prov
+                and status["status"]=="STRUCTURAL_PENDING_REVIEW"
+                and status["metadata_sha256"]==approved_metadata
+                and status["inventory_sha256"]==meta["inventory_sha256"]==approved_inventory
+                and inventory_digest(meta["catalogs"])==approved_inventory
+                and status["failure_categories"]==[] and status["cleanup_failure_categories"]==[]
+                and status["exact_backend_absence_verified"] is True
+                and status["live_authorization_test_approved"] is False,"inventory_drift")
+        return True
+    except Blocked: raise
+    except BaseException: raise Blocked("evidence_failed") from None
+
+def code_of(exc):
+    if isinstance(exc,Blocked): return exc.code
+    if isinstance(exc,KeyboardInterrupt): return "operator_interrupted"
+    return "worker_failed"
+
+class PhaseFailure(Blocked):
+    def __init__(self,code,cleanup):
+        super().__init__(code)
+        self.cleanup=tuple(cleanup)
+
+def remaining(deadline):
+    t=deadline-time.monotonic()
+    require(t>0,"worker_timeout")
+    return t
+
+def send(channel,msg,deadline):
+    payload=canon(msg)
+    require(len(payload)<=MAX_PACKET,"worker_protocol")
+    channel.settimeout(remaining(deadline))
+    require(channel.send(payload)==len(payload),"worker_protocol")
+
+def send_folder(channel,fd,deadline):
+    check_dir(fd,private=True)
+    channel.settimeout(remaining(deadline))
+    require(channel.sendmsg([b"FD"],[(socket.SOL_SOCKET,socket.SCM_RIGHTS,array.array("i",[fd]))])==2,
+            "worker_protocol")
+
+def receive_folder(channel,deadline):
+    descriptors=[]
+    try:
+        channel.settimeout(remaining(deadline))
+        data,anc,flags,_=channel.recvmsg(2,socket.CMSG_SPACE(array.array("i").itemsize),
+                                          socket.MSG_CMSG_CLOEXEC)
+        for level,typ,raw in anc:
+            if (level,typ)==(socket.SOL_SOCKET,socket.SCM_RIGHTS):
+                fds=array.array("i"); fds.frombytes(raw[:len(raw)-(len(raw)%fds.itemsize)])
+                descriptors.extend(fds)
+        require(data==b"FD" and len(anc)==1 and len(descriptors)==1
+                and not flags&(socket.MSG_TRUNC|socket.MSG_CTRUNC),"worker_protocol")
+        check_dir(descriptors[0],private=True)
+        return descriptors.pop()
+    finally:
+        for fd in descriptors: os.close(fd)
+
+STOP_REQUESTED=False
+
+def receive(channel,deadline,*,interruptible=False):
+    while True:
+        if interruptible and STOP_REQUESTED: raise Blocked("operator_interrupted")
+        channel.settimeout(min(.25,remaining(deadline)) if interruptible else remaining(deadline))
+        try:
+            raw=channel.recv(MAX_PACKET+1)
+            break
+        except TimeoutError:
+            if not interruptible: raise
+    require(0<len(raw)<=MAX_PACKET,"worker_protocol")
+    try: msg=json.loads(raw)
+    except Exception: raise Blocked("worker_protocol") from None
+    require(type(msg) is dict and type(msg.get("kind")) is str,"worker_protocol")
+    return msg
+
+def report_template():
+    return {"connected":False,"trusted_identity":False,"transaction_attempted":False,
+            "rollback_ack_idle":False,"closed":False,"absence_observed":False,
+            "failure":None,"cleanup_failures":[],"value":None,"inventory_sha256":None}
+
+def session_work(phase,tag,password,ca,ca_sha,folderfd,identity,notify,stage,prov,
+                 approved_digest=None,approved=False,*,connector=connect):
+    # Only in-memory unit tests substitute connector.
+    conn=None
+    report=report_template()
+    version=None
+    payload=None
+    try:
+        active_tag=tag if phase=="collect" else tag+"-verify"
+        if phase=="verify": validate_identity(identity,tag)
+        conn=connector(active_tag,password,ca,ca_sha)
+        report["connected"]=True
+        version=check_connection(conn,active_tag)
+        backend=read_identity(conn,active_tag)
+        report["trusted_identity"]=True
+        notify(backend)
+        if phase=="collect":
+            report["transaction_attempted"]=True
+            start_readonly(conn)
+            payload=collect_catalogs(conn,stage=stage,approved_digest=approved_digest,approved=approved)
+        else:
+            report["transaction_attempted"]=True
+            verify_absence(conn,tag,identity)
+            report["rollback_ack_idle"]=True
+            report["absence_observed"]=True
+    except BaseException as exc:
+        report["failure"]=code_of(exc)
+        if isinstance(exc,PhaseFailure): report["cleanup_failures"].extend(exc.cleanup)
+    finally:
+        if conn is not None:
+            if phase=="collect" and report["transaction_attempted"]:
+                try:
+                    rollback(conn)
+                    report["rollback_ack_idle"]=True
+                except BaseException:
+                    report["cleanup_failures"].append("cleanup_uncertain")
+            try:
+                close_checked(conn)
+                report["closed"]=True
+            except BaseException:
+                report["cleanup_failures"].append("cleanup_uncertain")
+    if report["failure"] is None and not report["cleanup_failures"]:
+        try:
+            require(report["transaction_attempted"] and report["rollback_ack_idle"] and report["closed"],
+                    "cleanup_uncertain")
+            if phase=="collect":
+                report["inventory_sha256"]=payload["inventory_sha256"]
+                metadata={"status":"COLLECTED_NOT_APPROVED","project":PROJECT,"run_id":tag,
+                          "stage":stage,"server_version":version,"time_utc":datetime.now(timezone.utc).isoformat(),
+                          "provenance":prov,"session":{"verified_endpoint":HOST,"server_version":version,
+                          "tls_verified_by_libpq":True,"read_only_repeatable_read":True,
+                          "runtime_checks_passed_before_connect":True,
+                          "collector_rollback_ack_idle":True,"collector_closed":True},
+                          **payload}
+                report["value"]=private_write(folderfd,"metadata.private.json",metadata)
+            else:
+                report["value"]="backend_absent"
+        except BaseException as exc:
+            report["failure"]=code_of(exc)
+    return report
+
+def worker(ch,phase,tag,password,ca,ca_sha,identity,stage,prov,approved_digest,approved):
+    fd=None
+    try:
+        fd=receive_folder(ch,time.monotonic()+HANDSHAKE_SECONDS)
+        check_dir(fd,private=True)
+        require(receive(ch,time.monotonic()+HANDSHAKE_SECONDS)=={"kind":"start"},"worker_protocol")
+        def notify(backend):
+            deadline=time.monotonic()+HANDSHAKE_SECONDS
+            send(ch,{"kind":"identity","value":backend},deadline)
+            require(receive(ch,deadline)=={"kind":"continue"},"worker_protocol")
+        report=session_work(phase,tag,password,ca,ca_sha,fd,identity,notify,stage,prov,approved_digest,approved)
+        send(ch,{"kind":"report","value":report},time.monotonic()+HANDSHAKE_SECONDS)
+    except BaseException as exc:
+        try:
+            report=report_template(); report["failure"]=code_of(exc)
+            send(ch,{"kind":"report","value":report},time.monotonic()+1)
+        except BaseException: pass
+    finally:
+        if fd is not None: os.close(fd)
+        ch.close()
+
+def stop_worker(proc):
+    for action in (lambda:os.kill(proc.pid,signal.SIGINT),proc.terminate,proc.kill):
+        if not proc.is_alive(): break
+        try: action()
+        except ProcessLookupError: pass
+        proc.join(STOP_GRACE)
+    return not proc.is_alive()
+
+def validate_report(report,phase,identity):
+    keys=report_template()
+    require(type(report) is dict and set(report)==set(keys),"worker_protocol")
+    for k,v in keys.items():
+        if type(v) is bool: require(type(report[k]) is bool,"worker_protocol")
+    require(report["failure"] is None or (type(report["failure"]) is str and report["failure"] in CODES),"worker_protocol")
+    require(type(report["cleanup_failures"]) is list and len(report["cleanup_failures"])<=4
+            and all(type(x) is str and x in CODES for x in report["cleanup_failures"]),"worker_protocol")
+    require(not report["trusted_identity"] or (identity is not None and report["connected"]),
+            "worker_protocol")
+    require(not report["transaction_attempted"] or report["trusted_identity"],"worker_protocol")
+    require(not report["rollback_ack_idle"] or report["transaction_attempted"],"worker_protocol")
+    require(not report["closed"] or report["connected"],"worker_protocol")
+    if report["failure"] is None and not report["cleanup_failures"]:
+        require(report["trusted_identity"] and report["rollback_ack_idle"] and report["closed"]
+                and type(report["value"]) is str,"worker_protocol")
+        if phase=="collect":
+            require(bool(HEX.fullmatch(report["value"])) and
+                    type(report["inventory_sha256"]) is str and bool(HEX.fullmatch(report["inventory_sha256"])),
+                    "worker_protocol")
+        else: require(report["value"]=="backend_absent" and report["absence_observed"],"worker_protocol")
+    else: require(report["value"] is None,"worker_protocol")
+    return report
+
+def phase_template():
+    return {"start_sent":False,"identity":None,"continued":False,"worker_reaped":False,
+            "normal_exit":False,"supervisor_failure":None,"supervisor_cleanup_failures":[],"report":None}
+
+def supervise(phase,tag,password,ca,ca_sha,folderfd,identity,stage,prov,approved_digest=None,approved=False,*,entry=worker):
+    result=phase_template()
+    require(phase in ("collect","verify") and bool(RUN_ID.fullmatch(tag)),"worker_protocol")
+    if phase=="verify": validate_identity(identity,tag)
+    ctx=multiprocessing.get_context("spawn")
+    parent,child=socket.socketpair(socket.AF_UNIX,socket.SOCK_SEQPACKET)
+    proc=ctx.Process(target=entry,args=(child,phase,tag,password,ca,ca_sha,
+                                      identity,stage,prov,approved_digest,approved))
+    deadline=time.monotonic()+(PHASE_SECONDS if phase=="collect" else VERIFY_PHASE_SECONDS)
+    launched=False
+    try:
+        require(not STOP_REQUESTED,"operator_interrupted")
+        proc.start(); launched=True; child.close()
+        send_folder(parent,folderfd,deadline)
+        send(parent,{"kind":"start"},deadline); result["start_sent"]=True
+        msg=receive(parent,min(deadline,time.monotonic()+HANDSHAKE_SECONDS),interruptible=True)
+        if msg.get("kind")=="identity":
+            require(set(msg)=={"kind","value"},"worker_protocol")
+            result["identity"]=validate_identity(msg["value"],tag if phase=="collect" else tag+"-verify")
+            require(not STOP_REQUESTED,"operator_interrupted")
+            send(parent,{"kind":"continue"},deadline); result["continued"]=True
+            msg=receive(parent,deadline,interruptible=True)
+        require(msg.get("kind")=="report" and set(msg)=={"kind","value"},"worker_protocol")
+        result["report"]=validate_report(msg["value"],phase,result["identity"])
+        proc.join(min(STOP_GRACE,remaining(deadline)))
+        require(not proc.is_alive() and proc.exitcode==0,"cleanup_uncertain")
+        result["normal_exit"]=True
+    except BaseException as exc:
+        result["supervisor_failure"]=("worker_timeout" if isinstance(exc,TimeoutError) else
+            "worker_protocol" if isinstance(exc,(OSError,ValueError,TypeError,KeyError,AttributeError)) else code_of(exc))
+    finally:
+        mask=signal.pthread_sigmask(signal.SIG_BLOCK,{signal.SIGINT,signal.SIGTERM})
+        try:
+            parent.close(); child.close()
+            if launched or proc.pid is not None:
+                try: result["worker_reaped"]=stop_worker(proc)
+                except BaseException: result["supervisor_cleanup_failures"].append("cleanup_uncertain")
+                if result["worker_reaped"]: proc.close()
+                else: result["supervisor_cleanup_failures"].append("cleanup_uncertain")
+            else:
+                result["worker_reaped"]=True
+                proc.close()
+        finally:
+            signal.pthread_sigmask(signal.SIG_SETMASK,mask)
+    return result
+
+def open_folder_worker(ch,root,run_id,create):
+    rootfd=fd=None
+    try:
+        rootfd=evidence_root(root) if run_id is None else receive_folder(ch,time.monotonic()+EVIDENCE_SECONDS)
+        fd=rootfd if run_id is None else run_folder(rootfd,run_id,create=create)
+        send_folder(ch,fd,time.monotonic()+EVIDENCE_SECONDS)
+    except BaseException:
+        # No path/error text over IPC.
+        pass
+    finally:
+        if fd is not None and fd!=rootfd: os.close(fd)
+        if rootfd is not None: os.close(rootfd)
+        ch.close()
+
+def bounded_open(root,run_id=None,*,create=False):
+    ctx=multiprocessing.get_context("spawn")
+    parent,child=socket.socketpair(socket.AF_UNIX,socket.SOCK_SEQPACKET)
+    proc=ctx.Process(target=open_folder_worker,args=(child,root if run_id is None else None,run_id,create))
+    deadline=time.monotonic()+EVIDENCE_SECONDS
+    fd=None
+    try:
+        proc.start(); child.close()
+        if run_id is not None: send_folder(parent,root,deadline)
+        fd=receive_folder(parent,deadline)
+        proc.join(min(STOP_GRACE,remaining(deadline)))
+        require(not proc.is_alive() and proc.exitcode==0,"evidence_failed")
+        result=fd; fd=None
+        return result
+    except BaseException:
+        raise Blocked("evidence_failed") from None
+    finally:
+        if fd is not None: os.close(fd)
+        parent.close(); child.close()
+        if proc.pid is not None:
+            require(stop_worker(proc),"cleanup_uncertain")
+        proc.close()
+
+def evidence_worker(ch,operation,args):
+    fd=None
+    try:
+        fd=receive_folder(ch,time.monotonic()+EVIDENCE_SECONDS)
+        if operation=="digest": value=read_private_digest(fd)
+        elif operation=="status": value=private_write(fd,"status.json",args)
+        elif operation=="prior": value=validate_prior(fd,*args)
+        else: raise Blocked("evidence_failed")
+        send(ch,{"kind":"result","value":value},time.monotonic()+1)
+    except BaseException as exc:
+        try: send(ch,{"kind":"failure","code":code_of(exc)},time.monotonic()+1)
+        except BaseException: pass
+    finally:
+        if fd is not None: os.close(fd)
+        ch.close()
+
+def bounded_evidence(fd,operation,args=None,*,entry=evidence_worker):
+    # Potentially blocking file reads/writes/fsync and prior verification are
+    # supervised separately from DB worker. A failed/missing final receipt
+    # is HOLD, never a successful collection. SIGINT is deferred by parent.
+    ctx=multiprocessing.get_context("spawn")
+    parent,child=socket.socketpair(socket.AF_UNIX,socket.SOCK_SEQPACKET)
+    proc=ctx.Process(target=entry,args=(child,operation,args))
+    deadline=time.monotonic()+EVIDENCE_SECONDS
+    try:
+        proc.start(); child.close()
+        send_folder(parent,fd,deadline)
+        msg=receive(parent,deadline)
+        require(msg.get("kind")=="result" and set(msg)=={"kind","value"},"evidence_failed")
+        proc.join(min(STOP_GRACE,remaining(deadline)))
+        require(not proc.is_alive() and proc.exitcode==0,"evidence_failed")
+        return msg["value"]
+    except BaseException:
+        raise Blocked("evidence_failed") from None
+    finally:
+        parent.close(); child.close()
+        if proc.pid is not None:
+            require(stop_worker(proc),"cleanup_uncertain")
+        proc.close()
+
+TRUST_FAILURES=frozenset(("unsafe_environment","runtime_mismatch","ca_invalid","connection_failed",
+    "connection_mismatch","unsupported_server","settings_mismatch","identity_invalid",
+    "credentials_unavailable","state_mismatch","worker_protocol","provenance_mismatch"))
+# Only cleanly reaped, trusted, positively identified and continued workers
+# can trigger the independently approved verifier. Missing report after
+# watchdog timeout is eligible only if identity was retained and reap proved.
+def phase_failures(phase):
+    r=phase["report"] or report_template()
+    return ([x for x in (phase["supervisor_failure"],r["failure"]) if x],
+            phase["supervisor_cleanup_failures"]+r["cleanup_failures"])
+
+def eligible_verifier(phase):
+    failures,cleanup=phase_failures(phase)
+    return (phase["start_sent"] and phase["identity"] is not None and phase["continued"]
+            and phase["worker_reaped"] and not phase["supervisor_cleanup_failures"]
+            and not set(failures)&TRUST_FAILURES
+            and ((phase["report"] is None and phase["supervisor_failure"]=="worker_timeout")
+                 or (phase["report"] is not None and phase["report"]["trusted_identity"])))
+
+def clean_phase(phase):
+    failures,cleanup=phase_failures(phase)
+    r=phase["report"]
+    return (not failures and not cleanup and phase["worker_reaped"] and phase["normal_exit"]
+            and r is not None and r["trusted_identity"] and r["transaction_attempted"]
+            and r["rollback_ack_idle"] and r["closed"])
+
+def execute_collection(password,ca,ca_sha,folderfd,tag,stage,prov,approved_digest=None,approved=False,
+                       *,supervisor=supervise,evidence=bounded_evidence):
+    collected=phase_template()
+    verified=None
+    failures=[]; cleanup=[]
+    absence=False; digest=None; inventory=None
+    disposition="NOT_STARTED_OR_UNCERTAIN"
+    try:
+        collected=supervisor("collect",tag,password,ca,ca_sha,folderfd,None,stage,prov,approved_digest,approved)
+        f,c=phase_failures(collected); failures.extend(f); cleanup.extend(c)
+        if STOP_REQUESTED: failures.append("operator_interrupted")
+        # Independent connection explicitly contingent on validated original
+        # target/identity and proved reap. No automatic retry on trust failure.
+        if eligible_verifier(collected) and not STOP_REQUESTED:
+            verified=supervisor("verify",tag,password,ca,ca_sha,folderfd,collected["identity"],stage,prov)
+            f,c=phase_failures(verified); failures.extend(f); cleanup.extend(c)
+            absence=(clean_phase(verified) and verified["report"]["absence_observed"]
+                     and verified["identity"] is not None and
+                     tuple(verified["identity"][:2])!=tuple(collected["identity"][:2]))
+            if not absence: cleanup.append("cleanup_uncertain")
+            disposition="EXACT_IDENTITY_ABSENT" if absence else "INDEPENDENT_CHECK_UNCERTAIN"
+        else:
+            # start_sent False is not proof no socket start occurred; worker
+            # report and start handshake can establish a *preconnect* failure,
+            # otherwise do not claim absence.
+            r=collected["report"]
+            proven_no_connection=(collected["worker_reaped"] and collected["normal_exit"] and r is not None
+                and not r["connected"] and r["failure"] in
+                {"unsafe_environment","runtime_mismatch","ca_invalid","credentials_unavailable"})
+            disposition="PRECONNECT_REFUSAL_PROVEN" if proven_no_connection else "NO_RECONNECT_TRUST_OR_REAP_UNCERTAIN"
+            if not proven_no_connection: cleanup.append("cleanup_uncertain")
+        report=collected["report"] or report_template()
+        digest=report["value"]; inventory=report["inventory_sha256"]
+        if not (clean_phase(collected) and absence and digest and inventory):
+            if not failures: failures.append("evidence_failed")
+        elif evidence(folderfd,"digest")!=digest:
+            failures.append("evidence_failed")
+    except BaseException as exc:
+        failures.append(code_of(exc)); cleanup.append("cleanup_uncertain")
+    finally:
+        if STOP_REQUESTED: failures.append("operator_interrupted")
+        ok=not failures and not cleanup and absence and clean_phase(collected)
+        summary={"status":("STRUCTURAL_PENDING_REVIEW" if stage=="structural" else
+                 "DEFINITION_PENDING_REVIEW") if ok else "HOLD",
+                 "project":PROJECT,"run_id":tag,"stage":stage,"time_utc":datetime.now(timezone.utc).isoformat(),
+                 "provenance":prov,"approved_prior_inventory_sha256":approved_digest,
+                 "collection":collected,"verification":verified,"cleanup_disposition":disposition,
+                 "exact_backend_absence_verified":bool(absence),"metadata_sha256":digest,
+                 "inventory_sha256":inventory,"failure_categories":sorted(set(failures)),
+                 "cleanup_failure_categories":sorted(set(cleanup)),
+                 "live_authorization_test_approved":False,"requires_human_review":True}
+        out=evidence(folderfd,"status",summary)
+        require(type(out) is str and bool(HEX.fullmatch(out)),"evidence_failed")
+        if not STOP_REQUESTED and ok: print("Private status receipt SHA-256:",out,flush=True)
+    # A signal during status write must still result in a nonzero exit, and
+    # an operator must require both final receipt AND exit 0 for validity.
+    return ok and not STOP_REQUESTED
+
+def main(argv=None):
+    global STOP_REQUESTED
+    class SafeParser(argparse.ArgumentParser):
+        def error(self,_message): self.exit(2,"HOLD: invalid arguments\n")
+    p=SafeParser(description="Separate staged catalog-only DEV preflight; no mutation path.")
+    p.add_argument("--stage",choices=("structural","definition"))
+    p.add_argument("--project-id",default="")
+    p.add_argument("--separate-readonly-approval",action="store_true")
+    p.add_argument("--confirmed-trusted-runtime-and-egress",action="store_true")
+    p.add_argument("--confirmed-quiet-window",action="store_true")
+    p.add_argument("--confirmed-local-private-storage",action="store_true")
+    p.add_argument("--confirmed-structural-server-catalog-safety",action="store_true")
+    p.add_argument("--confirmed-definition-safety-and-privileged-access",action="store_true")
+    p.add_argument("--approved-structural-run",default="")
+    p.add_argument("--approved-inventory-sha256",default="")
+    p.add_argument("--approved-metadata-sha256",default="")
+    p.add_argument("--approved-status-sha256",default="")
+    p.add_argument("--confirmed-prior-clean-exit",action="store_true")
+    p.add_argument("--reviewed-commit",default="")
+    p.add_argument("--reviewed-source-sha256",default="")
+    p.add_argument("--reviewed-runtime-image",default="")
+    p.add_argument("--ca-file",default="")
+    p.add_argument("--ca-sha256",default="")
+    p.add_argument("--evidence-root",default="")
+    args=p.parse_args(argv)
+    if args.stage is None:
+        print("Offline mode: no connection; catalog inventory only.")
+        return 0
+    rootfd=folderfd=None
+    previous={}
+    password=None
+    STOP_REQUESTED=False
+    try:
+        require(args.project_id==PROJECT and args.separate_readonly_approval
+                and args.confirmed_trusted_runtime_and_egress and args.confirmed_quiet_window
+                and args.confirmed_local_private_storage and args.confirmed_structural_server_catalog_safety,"approval_required")
+        if args.stage=="definition":
+            require(args.confirmed_definition_safety_and_privileged_access
+                    and bool(RUN_ID.fullmatch(args.approved_structural_run))
+                    and bool(HEX.fullmatch(args.approved_inventory_sha256))
+                    and bool(HEX.fullmatch(args.approved_metadata_sha256))
+                    and bool(HEX.fullmatch(args.approved_status_sha256)) and args.confirmed_prior_clean_exit,"approval_required")
+        else:
+            require(not any((args.confirmed_definition_safety_and_privileged_access,args.approved_structural_run,
+                             args.approved_inventory_sha256,args.approved_metadata_sha256,args.approved_status_sha256,
+                             args.confirmed_prior_clean_exit)),"approval_required")
+        check_environment(os.environ)
+        check_runtime()
+        ca=check_ca(args.ca_file,args.ca_sha256)
+        prov=provenance(args.reviewed_commit,args.reviewed_source_sha256,args.reviewed_runtime_image,args.ca_sha256)
+        require(sys.stdin.isatty() and sys.stderr.isatty(),"credentials_unavailable")
+        def interrupted(_sig,_frame):
+            global STOP_REQUESTED
+            STOP_REQUESTED=True
+        for sig in (signal.SIGINT,signal.SIGTERM):
+            previous[sig]=signal.signal(sig,interrupted)
+        rootfd=bounded_open(args.evidence_root)
+        if args.stage=="definition":
+            fd=bounded_open(rootfd,args.approved_structural_run)
+            try:
+                require(bounded_evidence(fd,"prior",(args.approved_structural_run,args.approved_inventory_sha256,
+                    args.approved_metadata_sha256,args.approved_status_sha256,prov)) is True,"approval_required")
+            finally: os.close(fd)
+            prov={**prov,"definition_approval":{"prior_run":args.approved_structural_run,
+                "inventory_sha256":args.approved_inventory_sha256,"metadata_sha256":args.approved_metadata_sha256,
+                "status_sha256":args.approved_status_sha256,"operator_confirmed_prior_exit_and_safety":True}}
+        require(not STOP_REQUESTED,"operator_interrupted")
+        run_id="hg-preflight97-"+uuid.uuid4().hex
+        folderfd=bounded_open(rootfd,run_id,create=True)
+        # Fixed generated receipt only, no operator path or metadata.
+        print("Private run receipt:",run_id,flush=True)
+        with warnings.catch_warnings():
+            warnings.simplefilter("error",getpass.GetPassWarning)
+            password=getpass.getpass("DEV database password (not logged): ")
+        require(bool(password) and not STOP_REQUESTED,"credentials_unavailable")
+        ok=execute_collection(password,ca,args.ca_sha256,folderfd,run_id,args.stage,prov,
+            args.approved_inventory_sha256 or None,args.confirmed_definition_safety_and_privileged_access)
+        print("Metadata collected; HOLD for independent review." if ok else
+              "HOLD: collection or cleanup incomplete; inspect private status locally.")
+        return 0 if ok else 1
+    except BaseException as exc:
+        print("HOLD:",code_of(exc),file=sys.stderr)
+        return 1
+    finally:
+        password=None
+        if folderfd is not None: os.close(folderfd)
+        if rootfd is not None: os.close(rootfd)
+        for sig,handler in previous.items(): signal.signal(sig,handler)
+
+if __name__=="__main__":
+    raise SystemExit(main())
