@@ -27,6 +27,7 @@ import uuid
 import warnings
 
 from dataclasses import dataclass
+from contextlib import contextmanager
 from types import MappingProxyType
 
 RPC_SIGNATURE = "public.hg_admin_change_authorization(uuid,text,text,text,text,bigint,text)"
@@ -122,10 +123,21 @@ SELECT r.oid::bigint,r.rolname::text,r.rolsuper,r.rolinherit,r.rolcreaterole,
 FROM pg_catalog.pg_roles r CROSS JOIN pg_catalog.pg_proc p
 WHERE p.oid=pg_catalog.to_regprocedure('{RPC_SIGNATURE}') ORDER BY r.oid
 """, "oid:i name:s super:b inherit:b create_role:b create_db:b login:b replication:b bypass_rls:b rpc_execute:b schema_usage:b rpc_grant:b schema_usage_grant:b schema_create:b schema_create_grant:b", 3),
+    "server_version": spec("""
+SELECT pg_catalog.current_setting('server_version_num')::int
+""", "version:i", 1, 1),
+    "role_paths": spec("""
+SELECT r.oid::bigint,t.oid::bigint,
+ pg_catalog.pg_has_role(r.oid,t.oid,'MEMBER'),
+ pg_catalog.pg_has_role(r.oid,t.oid,'USAGE'),
+ pg_catalog.pg_has_role(r.oid,t.oid,'SET'),
+ pg_catalog.pg_has_role(r.oid,t.oid,'MEMBER WITH ADMIN OPTION')
+FROM pg_catalog.pg_roles r CROSS JOIN pg_catalog.pg_roles t ORDER BY 1,2
+""", "role:i target:i member:b inherit:b set_role:b admin:b", 9, 65536, 2),
     "database": spec("""
 SELECT d.oid::bigint,d.datdba::bigint FROM pg_catalog.pg_database d WHERE d.datname=current_database()
 """, "oid:i owner:i", 1, 1),
-    "graph_counts": spec("""
+    "graph_counts": spec(TARGETS + """
 SELECT (SELECT count(*) FROM pg_catalog.pg_roles),
  (SELECT count(*) FROM pg_catalog.pg_auth_members),
  (SELECT count(*) FROM pg_catalog.pg_depend),
@@ -134,8 +146,21 @@ SELECT (SELECT count(*) FROM pg_catalog.pg_roles),
  (SELECT count(*) FROM pg_catalog.pg_class),
  (SELECT count(*) FROM pg_catalog.pg_cast),
  (SELECT count(*) FROM pg_catalog.pg_foreign_table),
- (SELECT count(*) FROM pg_catalog.pg_inherits)
-""", "roles:i memberships:i dependencies:i types:i routine_catalog:i relation_catalog:i casts:i foreign_tables:i inheritance:i", 1, 1),
+ (SELECT count(*) FROM pg_catalog.pg_inherits),
+ (SELECT count(*) FROM pg_catalog.pg_constraint WHERE conrelid IN (SELECT oid FROM targets) OR confrelid IN (SELECT oid FROM targets)),
+ (SELECT count(*) FROM pg_catalog.pg_index WHERE indrelid IN (SELECT oid FROM targets)),
+ (SELECT count(*) FROM pg_catalog.pg_trigger WHERE tgrelid IN (SELECT oid FROM targets)),
+ (SELECT count(*) FROM pg_catalog.pg_rewrite WHERE ev_class IN (SELECT oid FROM targets)),
+ (SELECT count(*) FROM pg_catalog.pg_policy WHERE polrelid IN (SELECT oid FROM targets)),
+ (SELECT count(*) FROM pg_catalog.pg_event_trigger),
+ (SELECT count(*) FROM pg_catalog.pg_extension),
+ (SELECT count(*) FROM pg_catalog.pg_foreign_server),
+ (SELECT count(*) FROM pg_catalog.pg_sequence),
+ (SELECT count(*) FROM pg_catalog.pg_publication),
+ (SELECT count(*) FROM pg_catalog.pg_publication_rel),
+ (SELECT count(*) FROM pg_catalog.pg_publication_namespace),
+ (SELECT count(*) FROM pg_catalog.pg_shdepend WHERE dbid=0 OR dbid=(SELECT oid FROM pg_catalog.pg_database WHERE datname=current_database()))
+""", "roles:i memberships:i dependencies:i types:i routine_catalog:i relation_catalog:i casts:i foreign_tables:i inheritance:i constraints:i indexes:i triggers:i rules:i policies:i event_triggers:i extensions:i foreign_servers:i sequence_catalog:i publications:i publication_relations:i publication_schemas:i shared_dependencies:i", 1, 1),
     "memberships": spec("""
 SELECT m.roleid::bigint,m.member::bigint,m.grantor::bigint,
  m.admin_option,m.inherit_option,m.set_option
@@ -162,12 +187,12 @@ SELECT y.oid::bigint,n.nspname::text,y.typname::text,y.typtype::text,
  y.typcategory::text,y.typbasetype::bigint,y.typelem::bigint,
  y.typinput::oid::bigint,y.typoutput::oid::bigint,y.typreceive::oid::bigint,
  y.typsend::oid::bigint,y.typmodin::oid::bigint,y.typmodout::oid::bigint,
- y.typrelid::bigint,
+ y.typrelid::bigint,y.typowner::bigint,y.typnamespace::bigint,y.typisdefined,y.typlen::text,y.typbyval,y.typcollation::bigint,
  CASE WHEN y.oid IN (SELECT a.atttypid FROM pg_catalog.pg_attribute a JOIN targets t ON t.oid=a.attrelid WHERE a.attnum>0 AND NOT a.attisdropped) THEN y.typdefaultbin::text END,
  CASE WHEN y.oid IN (SELECT a.atttypid FROM pg_catalog.pg_attribute a JOIN targets t ON t.oid=a.attrelid WHERE a.attnum>0 AND NOT a.attisdropped) THEN y.typdefault END
 FROM pg_catalog.pg_type y JOIN pg_catalog.pg_namespace n ON n.oid=y.typnamespace
 ORDER BY 1
-""", "oid:i schema:s name:s kind:s category:s base:i element:i input:i output:i receive:i send:i typmodin:i typmodout:i relation:i raw_default:?s default:?s", 1, 8192),
+""", "oid:i schema:s name:s kind:s category:s base:i element:i input:i output:i receive:i send:i typmodin:i typmodout:i relation:i owner:i namespace:i defined:b length:s byval:b collation:i raw_default:?s default:?s", 1, 8192),
     "casts": spec("""
 SELECT c.oid::bigint,c.castsource::bigint,c.casttarget::bigint,c.castfunc::bigint,
  c.castcontext::text,c.castmethod::text FROM pg_catalog.pg_cast c ORDER BY 1
@@ -176,10 +201,13 @@ SELECT c.oid::bigint,c.castsource::bigint,c.casttarget::bigint,c.castfunc::bigin
 SELECT p.oid::bigint,n.nspname::text,p.proname::text,p.proowner::bigint,
  l.lanname::text,p.prokind::text,p.prorettype::bigint,p.proargtypes::text,
  p.prosupport::oid::bigint,p.prosecdef,p.provolatile::text,
- CASE WHEN l.lanname='internal' THEN p.prosrc END
+ CASE WHEN l.lanname='internal' THEN p.prosrc END,
+ p.pronamespace::bigint,p.prolang::bigint,p.proisstrict,p.proretset,p.proparallel::text,
+ p.provariadic::bigint,p.pronargdefaults::int,p.proallargtypes::text,p.proargmodes::text,
+ p.proconfig::text,p.probin IS NOT NULL,p.prosqlbody IS NOT NULL,p.protrftypes::text,p.proleakproof
 FROM pg_catalog.pg_proc p JOIN pg_catalog.pg_namespace n ON n.oid=p.pronamespace
  JOIN pg_catalog.pg_language l ON l.oid=p.prolang ORDER BY 1
-""", "oid:i schema:s name:s owner:i language:s kind:s return_oid:i args:s support:i definer:b volatility:s internal_source:?s", 1, 16384),
+""", "oid:i schema:s name:s owner:i language:s kind:s return_oid:i args:s support:i definer:b volatility:s internal_source:?s namespace:i language_oid:i strict:b set_return:b parallel:s variadic:i defaults:i all_args:?s modes:?s config:?s has_binary:b has_sql_body:b transforms:?s leakproof:b", 1, 16384),
     "relation_catalog": spec("""
 SELECT c.oid::bigint,n.nspname::text,c.relname::text,c.relkind::text,c.relispartition,
  c.relowner::bigint,c.relpersistence::text
@@ -321,19 +349,33 @@ SELECT t.name,r.oid::bigint,pg_catalog.has_schema_privilege(r.oid,t.namespace_oi
  pg_catalog.has_table_privilege(r.oid,t.oid,'DELETE'),
  pg_catalog.has_table_privilege(r.oid,t.oid,'TRUNCATE'),
  pg_catalog.has_table_privilege(r.oid,t.oid,'REFERENCES'),
- pg_catalog.has_table_privilege(r.oid,t.oid,'TRIGGER')
+ pg_catalog.has_table_privilege(r.oid,t.oid,'TRIGGER'),
+ pg_catalog.has_schema_privilege(r.oid,t.namespace_oid,'CREATE'),
+ pg_catalog.has_schema_privilege(r.oid,t.namespace_oid,'USAGE WITH GRANT OPTION'),
+ pg_catalog.has_schema_privilege(r.oid,t.namespace_oid,'CREATE WITH GRANT OPTION'),
+ pg_catalog.has_table_privilege(r.oid,t.oid,'SELECT WITH GRANT OPTION'),
+ pg_catalog.has_table_privilege(r.oid,t.oid,'INSERT WITH GRANT OPTION'),
+ pg_catalog.has_table_privilege(r.oid,t.oid,'UPDATE WITH GRANT OPTION'),
+ pg_catalog.has_table_privilege(r.oid,t.oid,'DELETE WITH GRANT OPTION'),
+ pg_catalog.has_table_privilege(r.oid,t.oid,'TRUNCATE WITH GRANT OPTION'),
+ pg_catalog.has_table_privilege(r.oid,t.oid,'REFERENCES WITH GRANT OPTION'),
+ pg_catalog.has_table_privilege(r.oid,t.oid,'TRIGGER WITH GRANT OPTION')
 FROM targets t CROSS JOIN pg_catalog.pg_roles r ORDER BY 1,2
-""", "relation:s role:i usage:b select:b insert:b update:b delete:b truncate:b references:b trigger:b", 30, 8192, 2),
+""", "relation:s role:i usage:b select:b insert:b update:b delete:b truncate:b references:b trigger:b create:b usage_grant:b create_grant:b select_grant:b insert_grant:b update_grant:b delete_grant:b truncate_grant:b references_grant:b trigger_grant:b", 30, 8192, 2),
     "column_rights": spec(TARGETS + """
 SELECT t.name,r.oid::bigint,a.attnum::int,
  pg_catalog.has_column_privilege(r.oid,t.oid,a.attnum,'SELECT'),
  pg_catalog.has_column_privilege(r.oid,t.oid,a.attnum,'INSERT'),
  pg_catalog.has_column_privilege(r.oid,t.oid,a.attnum,'UPDATE'),
- pg_catalog.has_column_privilege(r.oid,t.oid,a.attnum,'REFERENCES')
+ pg_catalog.has_column_privilege(r.oid,t.oid,a.attnum,'REFERENCES'),
+ pg_catalog.has_column_privilege(r.oid,t.oid,a.attnum,'SELECT WITH GRANT OPTION'),
+ pg_catalog.has_column_privilege(r.oid,t.oid,a.attnum,'INSERT WITH GRANT OPTION'),
+ pg_catalog.has_column_privilege(r.oid,t.oid,a.attnum,'UPDATE WITH GRANT OPTION'),
+ pg_catalog.has_column_privilege(r.oid,t.oid,a.attnum,'REFERENCES WITH GRANT OPTION')
 FROM targets t JOIN pg_catalog.pg_attribute a ON a.attrelid=t.oid
  CROSS JOIN pg_catalog.pg_roles r WHERE a.attnum>0 AND NOT a.attisdropped
  ORDER BY 1,2,3
-""", "relation:s role:i column:i select:b insert:b update:b references:b", 20, 65536, 3),
+""", "relation:s role:i column:i select:b insert:b update:b references:b select_grant:b insert_grant:b update_grant:b references_grant:b", 20, 65536, 3),
     "sequences": spec(TARGETS + """
 SELECT DISTINCT s.oid::bigint,n.nspname::text,s.relname::text,t.name,d.refobjsubid::int,
  d.deptype::text,q.seqcache
@@ -352,9 +394,9 @@ SELECT c.relname::text,c.oid::bigint FROM pg_catalog.pg_class c
  JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace
 WHERE n.nspname='pg_catalog' AND c.relname IN
  ('pg_class','pg_proc','pg_type','pg_attrdef','pg_constraint','pg_trigger','pg_rewrite','pg_policy',
- 'pg_event_trigger','pg_extension','pg_cast','pg_operator','pg_opclass','pg_collation','pg_language')
+ 'pg_event_trigger','pg_extension','pg_cast','pg_operator','pg_opclass','pg_collation','pg_language','pg_authid','pg_tablespace')
 ORDER BY 1
-""", "name:s oid:i", 15, 15),
+""", "name:s oid:i", 17, 17),
     "activity": spec("""
 SELECT coalesce(a.backend_type,'unknown'),coalesce(a.state,'unknown'),count(*)
 FROM pg_catalog.pg_stat_activity a WHERE a.datname=current_database()
@@ -650,7 +692,7 @@ EXPECTED_ROLES = frozenset(("postgres","anon","authenticated","authenticator","s
 PROHIBITED = ("anon","authenticated")
 CATALOG_CLASSES = frozenset(("pg_class","pg_proc","pg_type","pg_attrdef","pg_constraint",
     "pg_trigger","pg_rewrite","pg_policy","pg_event_trigger","pg_extension","pg_cast",
-    "pg_operator","pg_opclass","pg_collation","pg_language"))
+    "pg_operator","pg_opclass","pg_collation","pg_language","pg_authid","pg_tablespace"))
 # These exact builtin OIDs/types are the only accepted RPC declaration types.
 ARG_OIDS = (2950,25,25,25,25,20,25)
 BUILTIN_TYPES = {2950:("uuid","uuid_in","uuid_out"),25:("text","textin","textout"),
@@ -658,6 +700,9 @@ BUILTIN_TYPES = {2950:("uuid","uuid_in","uuid_out"),25:("text","textin","textout
 # Strictly recognize NULL CONST serialized nodes, never parse arbitrary
 # PostgreSQL node trees into executable expressions. Any unrecognized
 # representation (including a non-NULL default) is a hard stop for deparse.
+BUILTIN_IO_OIDS = {2950:(2952,2953),25:(46,47),20:(460,461),3802:(3806,3804)}
+BUILTIN_LAYOUT = {2950:("U","16",False,0),25:("S","-1",False,100),
+                  20:("N","8",True,0),3802:("U","-1",False,0)}
 NULL_CONST = re.compile(r"\{CONST :consttype (20|25) :consttypmod -1 :constcollid (0|100)"
                         r" :constlen (8|-1) :constbyval (true|false) :constisnull true"
                         r" :location -?[0-9]+ :constvalue <>\}")
@@ -687,13 +732,67 @@ def closure(start,edges):
                 todo.append(nxt)
     return seen
 
+# Strict PostgreSQL aclitem[] text decoder. No evaluation of identifiers.
+# Array-level escaping is distinct from SQL-identifier quoting in aclitems.
+ACL_LETTERS={"a":"insert","r":"select","w":"update","d":"delete","D":"truncate",
+             "x":"references","t":"trigger","X":"execute","U":"usage","C":"create"}
+def normalized_acl_text(raw,names,allowed):
+    require(type(raw) is str and raw.startswith("{") and raw.endswith("}"),"privilege_incomplete")
+    if raw=="{}": return set()
+    tokens=[]; i=1; end=len(raw)-1
+    while i<end:
+        token=""
+        if raw[i]=='"':
+            i+=1
+            while i<end and raw[i]!='"':
+                if raw[i]==chr(92):
+                    i+=1; require(i<end,"privilege_incomplete")
+                token+=raw[i]; i+=1
+            require(i<end and raw[i]=='"',"privilege_incomplete"); i+=1
+        else:
+            while i<end and raw[i]!=",":
+                require(raw[i] not in ('"',chr(92),"{","}"),"privilege_incomplete")
+                token+=raw[i]; i+=1
+        tokens.append(token)
+        if i<end:
+            require(raw[i]=="," and i+1<end,"privilege_incomplete"); i+=1
+    # A quoted identifier may contain equals, slash, comma or doubled quotes.
+    ident=r'(?:[^"=/]+|"(?:[^"]|"")*")'
+    item=re.compile(r'('+ident+r')?=([a-zA-Z*]*)/('+ident+r')')
+    def oid(name):
+        if name is None: return 0
+        if name.startswith('"'): name=name[1:-1].replace('""','"')
+        require(name in names,"privilege_incomplete")
+        return names[name]
+    result=set()
+    for token in tokens:
+        m=item.fullmatch(token)
+        require(m is not None,"privilege_incomplete")
+        grantee,rights,grantor=m.groups()
+        grantee,grantor=oid(grantee),oid(grantor)
+        require(grantor!=0,"privilege_incomplete")
+        i=0
+        while i<len(rights):
+            priv=ACL_LETTERS.get(rights[i]); i+=1
+            require(priv in allowed,"privilege_incomplete")
+            option=i<len(rights) and rights[i]=="*"
+            if option: i+=1
+            row=(grantor,grantee,priv,option)
+            require(row not in result and not (option and grantee==0),"privilege_incomplete")
+            result.add(row)
+    return result
+
+def normalized_entries(rows):
+    return {(a["grantor"],a["grantee"],a["privilege"].lower(),a["grantable"]) for a in rows}
+
 def privilege_analysis(data):
     rpc=data["rpc"][0]
     roles={r["name"]:r for r in data["roles"]}
     role_by_id={r["oid"]:r for r in data["roles"]}
     role_ids=set(role_by_id)
     require(len(roles)==len(role_by_id)==len(data["roles"])
-            and EXPECTED_ROLES|{rpc["owner"],"pg_database_owner","pg_read_all_data","pg_write_all_data"}<=roles.keys()
+            and EXPECTED_ROLES|{rpc["owner"],"pg_database_owner","pg_read_all_data","pg_write_all_data",
+                "pg_execute_server_program","pg_read_server_files","pg_write_server_files"}<=roles.keys()
             and roles[rpc["owner"]]["oid"]==rpc["owner_oid"]
             and rpc["schema_owner"] in role_ids,"privilege_incomplete")
     require(len(data["rpc_acl"])==rpc["acl_count"] and
@@ -711,14 +810,16 @@ def privilege_analysis(data):
     require(0 not in exec_grants and not rpc["public_execute"],"privilege_exposed")
     require(all({m["role"],m["member"],m["grantor"]}<=role_ids for m in data["memberships"]),
             "privilege_incomplete")
-    inherit,sets,admin={},{},{}
+    inherit,sets,admin,members={},{},{},{}
     for m in data["memberships"]:
+        members.setdefault(m["member"],set()).add(m["role"])
         if m["inherit"]: inherit.setdefault(m["member"],set()).add(m["role"])
         if m["set_role"]: sets.setdefault(m["member"],set()).add(m["role"])
         if m["admin"]: admin.setdefault(m["member"],set()).add(m["role"])
     db_owner=data["database"][0]["owner"]
     require(db_owner in role_ids,"privilege_incomplete")
     implicit=roles["pg_database_owner"]["oid"]
+    members.setdefault(db_owner,set()).add(implicit)
     inherit.setdefault(db_owner,set()).add(implicit)
     sets.setdefault(db_owner,set()).add(implicit)
     # PostgreSQL 16 membership-edge INHERIT/SET flags (not only rolinherit).
@@ -748,6 +849,9 @@ def privilege_analysis(data):
                      "effective_schema_usage":effective_usage,"effective_execute_grant":effective_grant,
                      "effective_schema_usage_grant":usage_grant, "effective_schema_create":effective_create,
                      "effective_schema_create_grant":create_grant}
+    paths={(x["role"],x["target"]):x for x in data["role_paths"]}
+    require(len(paths)==len(data["role_paths"]) and set(paths)=={(a,b) for a in role_ids for b in role_ids},
+            "privilege_incomplete")
     for oid,r in role_by_id.items():
         # Superuser may SET ROLE to any role. Record SET+INHERIT combinations
         # (including schema usage on the resulting identity), not just direct ACL.
@@ -759,15 +863,42 @@ def privilege_analysis(data):
             if result[x]["effective_execute"] and result[x]["effective_schema_usage"])
         result[oid]["set_owner_or_superuser_roles"]=sorted(x for x in reachable
             if result[x]["inherits_owner"] or result[x]["superuser"])
-        result[oid]["admin_option_roles"]=sorted(set().union(*(admin.get(x,set()) for x in reachable)))
+        member_roles=role_ids if r["super"] else closure({oid},members)
+        admin_roles=role_ids if r["super"] else set().union(*(admin.get(x,set()) for x in member_roles))-{oid}
+        inherited=role_ids if r["super"] else set(result[oid]["inherited_roles"])
+        for target in role_ids:
+            path=paths[oid,target]
+            require((path["member"],path["inherit"],path["set_role"],path["admin"])==
+                    (target in member_roles,target in inherited,target in reachable,target in admin_roles),
+                    "privilege_incomplete")
+        result[oid]["member_roles"]=sorted(member_roles)
+        result[oid]["admin_option_roles"]=sorted(admin_roles)
+        result[oid]["reachable_privileged_attributes"]=sorted(
+            [x,attr] for x in reachable for attr in ("super","create_role","create_db","replication","bypass_rls")
+            if role_by_id[x][attr])
+        sensitive={"pg_execute_server_program","pg_read_server_files","pg_write_server_files",
+                   "pg_read_all_data","pg_write_all_data","pg_database_owner","pg_signal_backend",
+                   "pg_monitor","pg_read_all_stats","pg_read_all_settings","pg_stat_scan_tables",
+                   "pg_checkpoint","pg_create_subscription","pg_use_reserved_connections"}
+        # SET followed by INHERIT is also a reachable predefined capability.
+        all_inherited=set().union(*(set(result[x]["inherited_roles"]) for x in reachable))
+        result[oid]["reachable_sensitive_roles"]=sorted(x for x in all_inherited if role_by_id[x]["name"] in sensitive)
         result[oid]["implicit_database_owner_role"]=implicit if oid==db_owner else None
     for name in PROHIBITED:
         r=roles[name]
         a=result[r["oid"]]
         require(not a["set_execute_roles"] and not a["set_execute_grant_roles"] and not a["set_owner_or_superuser_roles"]
-                and not a["admin_option_roles"] and not r["create_role"] and not r["super"]
+                and not a["admin_option_roles"] and not a["reachable_privileged_attributes"]
+                and not a["reachable_sensitive_roles"] and not r["create_role"] and not r["super"]
                 and not r["replication"] and not r["bypass_rls"]
                 and not rpc[name+"_execute"], "privilege_exposed")
+    names={r["name"]:r["oid"] for r in data["roles"]}
+    require(normalized_acl_text(rpc["raw_acl"],names,("execute",))==normalized_entries(data["rpc_acl"])
+            and normalized_acl_text(rpc["schema_acl"],names,("usage","create"))==normalized_entries(data["schema_acl"]),
+            "privilege_incomplete")
+    if rpc["default_acl"]:
+        require(normalized_entries(data["rpc_acl"])=={(rpc["owner_oid"],rpc["owner_oid"],"execute",False),
+                (rpc["owner_oid"],0,"execute",False)},"privilege_incomplete")
     # Any privileged platform/custom role remains pending explicit review.
     return [dict(oid=k,**result[k]) for k in sorted(result)]
 
@@ -782,19 +913,55 @@ def reconcile_target_rights(data,privileges):
     counts={(r["relation"],r["scope"],r["column"]):r["count"] for r in data["target_acl_counts"]}
     require(set(counts)==expected and all(r["schema_owner"] in roles for r in data["relations"]),
             "privilege_incomplete")
-    grants={}; actual={}
+    grants={}; options={}; actual={}
+    relations={r["name"]:r for r in data["relations"]}
     for row in data["target_acl"]:
         key=(row["relation"],row["scope"],row["column"])
         priv=row["privilege"].lower()
         allowed={"table":TABLE_PRIVS,"column":COLUMN_PRIVS,"schema":("usage","create")}.get(row["scope"],())
         require(key in expected and priv in allowed and row["grantor"] in roles
-                and row["grantee"] in set(roles)|{0},"privilege_incomplete")
+                and row["grantee"] in set(roles)|{0} and not (row["grantee"]==0 and row["grantable"]),"privilege_incomplete")
         actual[key]=actual.get(key,0)+1
         grants.setdefault((*key,priv),set()).add(row["grantee"])
+        if row["grantable"]: options.setdefault((*key,priv),set()).add(row["grantee"])
     require(all(actual.get(k,0)==n for k,n in counts.items()),"privilege_incomplete")
-    def has(oid,key,priv):
+    # Check the original raw ACL or the documented NULL/default expansion,
+    # independent of the separately counted and exploded query results.
+    columns={(c["relation"],c["number"]):c for c in data["columns"]}
+    scoped={}
+    for row in data["target_acl"]:
+        scoped.setdefault((row["relation"],row["scope"],row["column"]),[]).append(row)
+    for t,scope,col in expected:
+        relation=relations[t]
+        if scope=="column":
+            raw=columns[t,col]["acl"]; allowed=COLUMN_PRIVS; owner=relation["owner"]
+        else:
+            raw=relation["acl" if scope=="table" else "schema_acl"]
+            allowed=TABLE_PRIVS if scope=="table" else ("usage","create")
+            owner=relation["owner" if scope=="table" else "schema_owner"]
+        wanted=(normalized_acl_text(raw,names,allowed) if raw is not None else
+                set() if scope=="column" else {(owner,owner,k,False) for k in allowed})
+        require(wanted==normalized_entries(scoped.get((t,scope,col),[])),"privilege_incomplete")
+    # Each copy of a shared schema ACL must agree, including grantor and option.
+    schema_sets={}
+    for t,r in relations.items():
+        schema=t.split(".")[0]
+        acl={(a["grantor"],a["grantee"],a["privilege"],a["grantable"])
+             for a in data["target_acl"] if a["scope"]=="schema" and a["relation"]==t}
+        pair=(r["schema_owner"],r["schema_acl"],acl)
+        require(schema not in schema_sets or schema_sets[schema]==pair,"privilege_incomplete")
+        schema_sets[schema]=pair
+    rpc=data["rpc"][0]
+    require(schema_sets["public"][0]==rpc["schema_owner"] and
+            (schema_sets["public"][1] is None or schema_sets["public"][1]==rpc["schema_acl"]) and
+            schema_sets["public"][2]=={(a["grantor"],a["grantee"],a["privilege"],a["grantable"]) for a in data["schema_acl"]},
+            "privilege_incomplete")
+    def has(oid,key,priv,option=False):
         if roles[oid]["super"]: return True
         rset=inherited[oid]
+        if option:
+            owner=relations[key[0]]["schema_owner" if key[1]=="schema" else "owner"]
+            return owner in rset or bool(options.get((*key,priv),set())&rset)
         if key[1]=="table":
             if priv=="select" and names.get("pg_read_all_data") in rset: return True
             if priv in ("insert","update","delete") and names.get("pg_write_all_data") in rset: return True
@@ -805,15 +972,21 @@ def reconcile_target_rights(data,privileges):
     for r in data["table_rights"]:
         t,oid=r["relation"],r["role"]
         require(r["usage"]==has(oid,(t,"schema",0),"usage") and
-                all(r[k]==has(oid,(t,"table",0),k) for k in TABLE_PRIVS),"privilege_incomplete")
+                r["create"]==has(oid,(t,"schema",0),"create") and
+                all(r[k+"_grant"]==has(oid,(t,"schema",0),k,True) for k in ("usage","create")) and
+                all(r[k]==has(oid,(t,"table",0),k) and r[k+"_grant"]==has(oid,(t,"table",0),k,True)
+                    for k in TABLE_PRIVS),"privilege_incomplete")
     for r in data["column_rights"]:
         t,oid,number=r["relation"],r["role"],r["column"]
         require(all(r[k]==(has(oid,(t,"table",0),k) or has(oid,(t,"column",number),k))
+                    for k in COLUMN_PRIVS) and
+                all(r[k+"_grant"]==(has(oid,(t,"table",0),k,True) or has(oid,(t,"column",number),k,True))
                     for k in COLUMN_PRIVS),"privilege_incomplete")
     return {"normalized_target_acl_entries":len(data["target_acl"]),
             "reconciled_target_acl_scopes":len(counts),"effective_table_rows":len(data["table_rights"]),
             "effective_column_rows":len(data["column_rights"]),
-            "set_role_paths":"join role reachability with all-principal effective rights; RLS and application authorization require separate review"}
+            "set_role_paths":"join role reachability with all-principal effective rights; RLS and application authorization require separate review",
+            "additional_routine_privileges":"UNRESOLVED: overloads, wrappers and other routines require separately approved literal scope"}
 
 def dependency_analysis(data):
     catalog={r["name"]:r["oid"] for r in data["catalog_ids"]}
@@ -824,7 +997,30 @@ def dependency_analysis(data):
     types={r["oid"]:r for r in data["types"]}
     routines={r["oid"]:r for r in data["routine_catalog"]}
     require(targets<=relation_meta.keys(),"dependency_unresolved")
-    require(all(c["type_oid"] in types for c in data["columns"]),"dependency_unresolved")
+    role_ids={r["oid"] for r in data["roles"]}
+    relation_names={r["name"]:r["oid"] for r in data["relations"]}
+    for r in data["relations"]:
+        m=relation_meta[r["oid"]]
+        require(r["name"]==m["schema"]+"."+m["name"] and
+                all(r[k]==m[k] for k in ("kind","owner","partition","persistence")),"dependency_unresolved")
+    require(all(r["owner"] in role_ids for r in relation_meta.values()),"dependency_unresolved")
+    require(all(x["relation"] in relation_meta and
+                (x["referenced"]==0 or x["referenced"] in relation_meta)
+                and (x["kind"]!="f" or x["referenced"]!=0)
+                and (x["relation"] in targets or x["referenced"] in targets) for x in data["constraints"]),
+            "dependency_unresolved")
+    require(all(x["relation"] in relation_names and x["oid"] in relation_meta and
+                relation_meta[x["oid"]]["kind"] in ("i","I") for x in data["indexes"]),
+            "dependency_unresolved")
+    require(all(x["relation"] in relation_names for k in ("triggers","rules","policies") for x in data[k]),
+            "dependency_unresolved")
+    require(all(x["function"] in routines and
+                (not x["constraint_relation"] or x["constraint_relation"] in relation_meta)
+                and (not x["constraint_oid"] or x["constraint_oid"] in {c["oid"] for c in data["constraints"]})
+                for x in data["triggers"]),"dependency_unresolved")
+    require(all({x["child"],x["parent"]}<=relation_meta.keys() for x in data["inheritance"]),
+            "dependency_unresolved")
+    require(all(c["type_oid"] in types and c["relation"] in relation_names for c in data["columns"]),"dependency_unresolved")
     require(all({x["source"],x["target"]}<=types.keys() and
                 (x["function"]==0 or x["function"] in routines) for x in data["casts"]),
             "dependency_unresolved")
@@ -834,6 +1030,9 @@ def dependency_analysis(data):
     # (including dependencies of those incoming objects). Unknown objects
     # stay named as OID pairs, never deparsed.
     anchors={(catalog["pg_class"],x) for x in targets}
+    anchors.update((catalog["pg_class"],x[k]) for x in data["constraints"] for k in ("relation","referenced") if x[k])
+    anchors.update((catalog["pg_class"],x["constraint_relation"]) for x in data["triggers"] if x["constraint_relation"])
+    anchors.update((catalog["pg_class"],x["oid"]) for x in data["sequences"])
     for key,klass in (("routines","pg_proc"),("constraints","pg_constraint"),("indexes","pg_class"),
                        ("triggers","pg_trigger"),("rules","pg_rewrite"),("policies","pg_policy"),
                        ("event_triggers","pg_event_trigger")):
@@ -862,6 +1061,7 @@ def dependency_analysis(data):
         if r["support"]: graph.setdefault(key,set()).add((catalog["pg_proc"],r["support"]))
     direct_incoming=set().union(*(incoming.get(x,set()) for x in anchors))
     reachable=closure(anchors|direct_incoming,graph)
+    require({o for c,o in reachable if c==catalog["pg_extension"]}<={x["oid"] for x in data["extensions"]},"dependency_unresolved")
     rel_ids={o for c,o in reachable if c==catalog["pg_class"]}
     type_ids={o for c,o in reachable if c==catalog["pg_type"]}
     proc_ids={o for c,o in reachable if c==catalog["pg_proc"]}
@@ -881,6 +1081,11 @@ def dependency_analysis(data):
     seq_ids={r["oid"] for r in data["sequence_catalog"]}
     require(seq_ids=={o for o,r in relation_meta.items() if r["kind"]=="S"}
             and {x["oid"] for x in data["sequences"]}<=seq_ids,"dependency_unresolved")
+    require(all(x["relation"] in relation_names and
+                (x["relation"],x["column"]) in {(c["relation"],c["number"]) for c in data["columns"]} and
+                x["schema"]==relation_meta[x["oid"]]["schema"] and x["name"]==relation_meta[x["oid"]]["name"]
+                and x["cache"]==next(q["cache"] for q in data["sequence_catalog"] if q["oid"]==x["oid"])
+                for x in data["sequences"]),"dependency_unresolved")
     pub_ids={r["oid"] for r in data["publications"]}
     require(all(x["publication"] in pub_ids and x["oid"] in relation_meta for x in data["publication_relations"])
             and all(x["publication"] in pub_ids for x in data["publication_schemas"]),
@@ -888,11 +1093,26 @@ def dependency_analysis(data):
     # OIDs outside known relation/type/routine sets are carried as raw pairs
     # for review, not claimed resolved. Dynamic SQL/PL bodies, extension hooks,
     # jobs/webhooks and external effects are inherently not proved by pg_depend.
+    require(all(x["database"] in (0,data["database"][0]["oid"]) for x in data["shared_dependencies"]),
+            "dependency_unresolved")
+    shared=[x for x in data["shared_dependencies"] if (x["class"],x["object"]) in reachable]
+    for x in data["shared_dependencies"]:
+        require((x["kind"] not in ("o","a","i","r") or
+                (x["refclass"]==catalog["pg_authid"] and x["refobject"] in role_ids))
+                and (x["kind"]!="t" or x["refclass"]==catalog["pg_tablespace"]),"dependency_unresolved")
+    for x in shared:
+        if x["kind"]=="o" and x["class"] in (catalog["pg_class"],catalog["pg_proc"]):
+            objects=relation_meta if x["class"]==catalog["pg_class"] else routines
+            require(x["refobject"]==objects[x["object"]]["owner"],"dependency_unresolved")
     return {"status":"INVENTORY_ONLY_NOT_SIDE_EFFECT_CLEARANCE",
+            "reachable_shared_dependencies":shared,
             "reachable_oid_pairs":sorted(reachable),
             "adjacent_incoming_oid_pairs":sorted(direct_incoming),
             "additional_relations":sorted(rel_ids-targets),
             "additional_routines":sorted(proc_ids-{x["oid"] for x in data["routines"]}),
+            "additional_relation_review_required":sorted(rel_ids-targets),
+            "routine_privilege_review_required":sorted(proc_ids-{data["rpc"][0]["oid"]}),
+            "reachable_extension_oids":sorted(o for c,o in reachable if c==catalog["pg_extension"]),
             "reachable_types":sorted(type_ids),"referenced_sequences":sorted(rel_ids&seq_ids),
             "owned_sequences":sorted({x["oid"] for x in data["sequences"]}),
             "unclassified_oid_pairs":sorted((c,o) for c,o in reachable
@@ -904,6 +1124,7 @@ def dependency_analysis(data):
 
 def review_contract(data):
     require(set(data)==set(STRUCTURAL_QUERIES),"contract_mismatch")
+    require(len(data["server_version"])==1 and 160000<=data["server_version"][0]["version"]<170000,"unsupported_server")
     counts=data["graph_counts"][0]
     require(all(counts[k]==len(data[k]) for k in counts),"dependency_unresolved")
     rpc=data["rpc"][0]
@@ -985,13 +1206,25 @@ def approve_definition(data,approved_digest,approved):
     for oid,(name,in_name,out_name) in BUILTIN_TYPES.items():
         t=types.get(oid,{})
         require(t.get("schema")=="pg_catalog" and t.get("name")==name and t.get("kind")=="b"
-                and not any(t.get(k,1) for k in ("base","element","relation","typmodin","typmodout")),
+                and (t.get("owner"),t.get("namespace"),t.get("defined"))==(10,11,True)
+                and tuple(t.get(k) for k in ("category","length","byval","collation"))==BUILTIN_LAYOUT[oid]
+                and (t.get("input"),t.get("output"))==BUILTIN_IO_OIDS[oid]
+                and not any(t.get(k,1) for k in ("base","element","relation","typmodin","typmodout"))
+                and t.get("raw_default") is None and t.get("default") is None,
                 "deparse_unproven")
         for field,expected_name in (("input",in_name),("output",out_name)):
             r=routines.get(t[field],{})
             require(r.get("schema")=="pg_catalog" and r.get("name")==expected_name
                     and r.get("language")=="internal" and r.get("internal_source")==expected_name
-                    and r.get("kind")=="f" and not r.get("definer",True) and r.get("support")==0,
+                    and r.get("kind")=="f" and not r.get("definer",True) and r.get("support")==0
+                    and (r.get("owner"),r.get("namespace"),r.get("language_oid"))==(10,11,12)
+                    and r.get("args")==str(2275 if field=="input" else oid)
+                    and r.get("return_oid")== (oid if field=="input" else 2275)
+                    and r.get("volatility")=="i" and r.get("strict") is True
+                    and r.get("set_return") is False and r.get("parallel")=="s"
+                    and r.get("variadic")==r.get("defaults")==0
+                    and all(r.get(k) is None for k in ("all_args","modes","config","transforms"))
+                    and all(r.get(k) is False for k in ("has_binary","has_sql_body","leakproof")),
                     "deparse_unproven")
     # PostgreSQL server/plugin safety, exact RPC body/ACL and reviewed privileged
     # principals cannot be established from catalogs alone. Separate explicit
@@ -1009,6 +1242,7 @@ def collect_catalogs(conn,*,stage="structural",approved_digest=None,approved=Fal
         if key=="rpc":
             require(not any(data[key][0][k] for k in ("anon_execute","authenticated_execute","public_execute")),
                     "privilege_exposed")
+    require(data["server_version"]==[{"version":conn.info.server_version}],"unsupported_server")
     analysis=review_contract(data)
     definition=None
     if stage=="definition":
@@ -1150,18 +1384,30 @@ def read_private_digest(fd,name="metadata.private.json"):
     return hashlib.sha256(private_read(fd,name)).hexdigest()
 
 def source_digest():
-    return hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
+    fd=os.open(__file__,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK|os.O_CLOEXEC)
+    with os.fdopen(fd,"rb") as f:
+        st=os.fstat(f.fileno())
+        require(stat.S_ISREG(st.st_mode) and 0<st.st_size<=1024*1024,"provenance_mismatch")
+        content=f.read(1024*1024+1)
+        after=os.fstat(f.fileno())
+        require(len(content)==st.st_size and (st.st_size,st.st_mtime_ns,st.st_ctime_ns)==
+                (after.st_size,after.st_mtime_ns,after.st_ctime_ns),"provenance_mismatch")
+        return hashlib.sha256(content).hexdigest()
 
-def provenance(commit,source_sha,image_digest,ca_sha):
+def provenance(commit,source_sha,image_digest,ca_sha,server_version,server_baseline_sha):
     require(type(commit) is str and bool(GIT_SHA.fullmatch(commit))
             and type(source_sha) is str and bool(HEX.fullmatch(source_sha))
             and source_digest()==source_sha and type(image_digest) is str
             and bool(re.fullmatch("sha256:[0-9a-f]{64}",image_digest))
-            and bool(HEX.fullmatch(ca_sha or "")),"provenance_mismatch")
+            and bool(HEX.fullmatch(ca_sha or ""))
+            and type(server_version) is int and 160000<=server_version<170000
+            and type(server_baseline_sha) is str and bool(HEX.fullmatch(server_baseline_sha)),
+            "provenance_mismatch")
     return {"reviewed_commit":commit,"source_sha256":source_sha,"query_inventory_sha256":query_digest(),
             "authorization_sql_sha256":SQL_ARTIFACT_SHA,"runtime_lock_sha256":LOCK_SHA,
             "pinned_base_image":BASE_IMAGE,"operator_reviewed_runtime_image":image_digest,
-            "ca_sha256":ca_sha,"expected_python":"3.12.16","expected_psycopg":"3.2.9",
+            "ca_sha256":ca_sha,"reviewed_server_version":server_version,
+            "operator_reviewed_server_baseline_sha256":server_baseline_sha,"expected_python":"3.12.16","expected_psycopg":"3.2.9",
             "expected_libpq":170005,"expected_typing_extensions":"4.15.0",
             "operator_confirmations":["independently_reviewed_runtime_and_egress","quiet_window",
                                       "trusted_local_private_storage","independent_pg_catalog_and_server_hook_baseline"],
@@ -1177,15 +1423,62 @@ def validate_prior(fd,run_id,approved_inventory,approved_metadata,approved_statu
         status_raw=private_read(fd,"status.json")
         require(hashlib.sha256(status_raw).hexdigest()==approved_status,"inventory_drift")
         status=json.loads(status_raw)
+        require(canon(meta)==raw and canon(status)==status_raw,"inventory_drift")
+        require(set(meta)=={"status","project","run_id","stage","server_version","time_utc","provenance",
+                "session","catalogs","analysis","inventory_sha256","definition"} and
+                set(status)=={"status","project","run_id","stage","time_utc","provenance",
+                "approved_prior_inventory_sha256","collection","verification","cleanup_disposition",
+                "exact_backend_absence_verified","metadata_sha256","inventory_sha256","failure_categories",
+                "cleanup_failure_categories","live_authorization_test_approved","requires_human_review"},
+                "inventory_drift")
         require(meta["run_id"]==status["run_id"]==run_id and meta["stage"]==status["stage"]=="structural"
-                and meta["provenance"]==status["provenance"]==prov
+                and meta["project"]==status["project"]==PROJECT
+                and canon(meta["provenance"])==canon(status["provenance"])==canon(prov)
+                and meta["status"]=="COLLECTED_NOT_APPROVED" and meta["definition"] is None
                 and status["status"]=="STRUCTURAL_PENDING_REVIEW"
+                and status["approved_prior_inventory_sha256"] is None
                 and status["metadata_sha256"]==approved_metadata
                 and status["inventory_sha256"]==meta["inventory_sha256"]==approved_inventory
                 and inventory_digest(meta["catalogs"])==approved_inventory
                 and status["failure_categories"]==[] and status["cleanup_failure_categories"]==[]
                 and status["exact_backend_absence_verified"] is True
-                and status["live_authorization_test_approved"] is False,"inventory_drift")
+                and status["cleanup_disposition"]=="EXACT_IDENTITY_ABSENT"
+                and status["live_authorization_test_approved"] is False
+                and status["requires_human_review"] is True,"inventory_drift")
+        for value in (meta["time_utc"],status["time_utc"]):
+            require(type(value) is str and datetime.fromisoformat(value).utcoffset()==timedelta(0),"inventory_drift")
+        require(datetime.fromisoformat(meta["time_utc"])<=datetime.fromisoformat(status["time_utc"]),"inventory_drift")
+        version=prov["reviewed_server_version"]
+        require(type(version) is int and 160000<=version<170000 and type(meta["server_version"]) is int and meta["server_version"]==version
+                and meta["catalogs"]["server_version"]==[{"version":version}]
+                and canon(meta["session"])==canon({"verified_endpoint":HOST,"server_version":version,
+                    "tls_verified_by_libpq":True,"read_only_repeatable_read":True,
+                    "runtime_checks_passed_before_connect":True,"collector_rollback_ack_idle":True,
+                    "collector_closed":True}),"inventory_drift")
+        for phase,key in (("collect","collection"),("verify","verification")):
+            item=status[key]
+            require(type(item) is dict and set(item)==set(phase_template()) and
+                    all(item[k] is True for k in ("start_sent","continued","worker_reaped","normal_exit"))
+                    and item["supervisor_failure"] is None and item["supervisor_cleanup_failures"]==[],
+                    "inventory_drift")
+            validate_identity(item["identity"],run_id if phase=="collect" else run_id+"-verify")
+            validate_report(item["report"],phase,item["identity"])
+            require(clean_phase(item),"inventory_drift")
+            report=item["report"]
+            if phase=="collect":
+                require(report["value"]==approved_metadata and report["inventory_sha256"]==approved_inventory
+                        and report["absence_observed"] is False,"inventory_drift")
+            else:
+                require(report["value"]=="backend_absent" and report["absence_observed"] is True
+                        and report["inventory_sha256"] is None,"inventory_drift")
+        require(status["collection"]["identity"][:2]!=status["verification"]["identity"][:2],"inventory_drift")
+        data=meta["catalogs"]
+        require(set(data)==set(STRUCTURAL_QUERIES),"inventory_drift")
+        for k,q in STRUCTURAL_QUERIES.items():
+            rows=data[k]
+            require(type(rows) is list and all(type(r) is dict and set(r)=={n for n,_ in q.fields} for r in rows),"inventory_drift")
+            validated_rows([tuple(r[n] for n,_ in q.fields) for r in rows],q)
+        require(canon(review_contract(data))==canon(meta["analysis"]),"inventory_drift")
         return True
     except Blocked: raise
     except BaseException: raise Blocked("evidence_failed") from None
@@ -1212,12 +1505,12 @@ def send(channel,msg,deadline):
     require(channel.send(payload)==len(payload),"worker_protocol")
 
 def send_folder(channel,fd,deadline):
-    check_dir(fd,private=True)
+    # Receiving workers independently validate the descriptor under their watchdog.
     channel.settimeout(remaining(deadline))
     require(channel.sendmsg([b"FD"],[(socket.SOL_SOCKET,socket.SCM_RIGHTS,array.array("i",[fd]))])==2,
             "worker_protocol")
 
-def receive_folder(channel,deadline):
+def receive_folder(channel,deadline,*,verify=True):
     descriptors=[]
     try:
         channel.settimeout(remaining(deadline))
@@ -1229,7 +1522,7 @@ def receive_folder(channel,deadline):
                 descriptors.extend(fds)
         require(data==b"FD" and len(anc)==1 and len(descriptors)==1
                 and not flags&(socket.MSG_TRUNC|socket.MSG_CTRUNC),"worker_protocol")
-        check_dir(descriptors[0],private=True)
+        if verify: check_dir(descriptors[0],private=True)
         return descriptors.pop()
     finally:
         for fd in descriptors: os.close(fd)
@@ -1269,6 +1562,7 @@ def session_work(phase,tag,password,ca,ca_sha,folderfd,identity,notify,stage,pro
         conn=connector(active_tag,password,ca,ca_sha)
         report["connected"]=True
         version=check_connection(conn,active_tag)
+        require(version==prov.get("reviewed_server_version"),"unsupported_server")
         backend=read_identity(conn,active_tag)
         report["trusted_identity"]=True
         notify(backend)
@@ -1359,6 +1653,7 @@ def validate_report(report,phase,identity):
     require(not report["transaction_attempted"] or report["trusted_identity"],"worker_protocol")
     require(not report["rollback_ack_idle"] or report["transaction_attempted"],"worker_protocol")
     require(not report["closed"] or report["connected"],"worker_protocol")
+    require(not report["absence_observed"] or (phase=="verify" and report["rollback_ack_idle"]),"worker_protocol")
     if report["failure"] is None and not report["cleanup_failures"]:
         require(report["trusted_identity"] and report["rollback_ack_idle"] and report["closed"]
                 and type(report["value"]) is str,"worker_protocol")
@@ -1366,7 +1661,7 @@ def validate_report(report,phase,identity):
             require(bool(HEX.fullmatch(report["value"])) and
                     type(report["inventory_sha256"]) is str and bool(HEX.fullmatch(report["inventory_sha256"])),
                     "worker_protocol")
-        else: require(report["value"]=="backend_absent" and report["absence_observed"],"worker_protocol")
+        else: require(report["value"]=="backend_absent" and report["absence_observed"] and report["inventory_sha256"] is None,"worker_protocol")
     else: require(report["value"] is None,"worker_protocol")
     return report
 
@@ -1387,7 +1682,9 @@ def supervise(phase,tag,password,ca,ca_sha,folderfd,identity,stage,prov,approved
     try:
         require(not STOP_REQUESTED,"operator_interrupted")
         proc.start(); launched=True; child.close()
+        require(not STOP_REQUESTED,"operator_interrupted")
         send_folder(parent,folderfd,deadline)
+        require(not STOP_REQUESTED,"operator_interrupted")
         send(parent,{"kind":"start"},deadline); result["start_sent"]=True
         msg=receive(parent,min(deadline,time.monotonic()+HANDSHAKE_SECONDS),interruptible=True)
         if msg.get("kind")=="identity":
@@ -1443,7 +1740,7 @@ def bounded_open(root,run_id=None,*,create=False):
     try:
         proc.start(); child.close()
         if run_id is not None: send_folder(parent,root,deadline)
-        fd=receive_folder(parent,deadline)
+        fd=receive_folder(parent,deadline,verify=False)
         proc.join(min(STOP_GRACE,remaining(deadline)))
         require(not proc.is_alive() and proc.exitcode==0,"evidence_failed")
         result=fd; fd=None
@@ -1481,20 +1778,28 @@ def bounded_evidence(fd,operation,args=None,*,entry=evidence_worker):
     parent,child=socket.socketpair(socket.AF_UNIX,socket.SOCK_SEQPACKET)
     proc=ctx.Process(target=entry,args=(child,operation,args))
     deadline=time.monotonic()+EVIDENCE_SECONDS
+    failure=None
     try:
         proc.start(); child.close()
         send_folder(parent,fd,deadline)
         msg=receive(parent,deadline)
+        if set(msg)=={"kind","code"} and msg["kind"]=="failure" and msg["code"] in CODES:
+            raise Blocked(msg["code"])
         require(msg.get("kind")=="result" and set(msg)=={"kind","value"},"evidence_failed")
         proc.join(min(STOP_GRACE,remaining(deadline)))
         require(not proc.is_alive() and proc.exitcode==0,"evidence_failed")
         return msg["value"]
+    except Blocked as exc:
+        failure=exc.code
+        raise
     except BaseException:
-        raise Blocked("evidence_failed") from None
+        failure="evidence_failed"
+        raise Blocked(failure) from None
     finally:
         parent.close(); child.close()
         if proc.pid is not None:
-            require(stop_worker(proc),"cleanup_uncertain")
+            if not stop_worker(proc):
+                raise PhaseFailure(failure or "evidence_failed",("cleanup_uncertain",))
         proc.close()
 
 TRUST_FAILURES=frozenset(("unsafe_environment","runtime_mismatch","ca_invalid","connection_failed",
@@ -1574,12 +1879,35 @@ def execute_collection(password,ca,ca_sha,folderfd,tag,stage,prov,approved_diges
                  "inventory_sha256":inventory,"failure_categories":sorted(set(failures)),
                  "cleanup_failure_categories":sorted(set(cleanup)),
                  "live_authorization_test_approved":False,"requires_human_review":True}
-        out=evidence(folderfd,"status",summary)
-        require(type(out) is str and bool(HEX.fullmatch(out)),"evidence_failed")
-        if not STOP_REQUESTED and ok: print("Private status receipt SHA-256:",out,flush=True)
+        try:
+            out=evidence(folderfd,"status",summary)
+            require(type(out) is str and bool(HEX.fullmatch(out)),"evidence_failed")
+            if not STOP_REQUESTED and ok: print("Private status receipt SHA-256:",out,flush=True)
+        except BaseException as exc:
+            # Preserve the original outcome even if final evidence cannot be
+            # persisted. No exception text, paths, identifiers or metadata.
+            print("HOLD: collection categories:",",".join(sorted(set(failures))) or "none",
+                  "; cleanup categories:",",".join(sorted(set(cleanup))) or "none",
+                  "; finalization category:",code_of(exc),
+                  "; finalization cleanup:",",".join(exc.cleanup) if isinstance(exc,PhaseFailure) else "none",
+                  file=sys.stderr,flush=True)
+            ok=False
     # A signal during status write must still result in a nonzero exit, and
     # an operator must require both final receipt AND exit 0 for validity.
     return ok and not STOP_REQUESTED
+
+@contextmanager
+def preconnection_deadline(seconds):
+    # No connection may begin in this scope. Restore handlers before the
+    # database phase, where interrupts must allow bounded cleanup.
+    def stop(sig,_frame):
+        raise Blocked("deadline_exceeded" if sig==signal.SIGALRM else "operator_interrupted")
+    old={sig:signal.signal(sig,stop) for sig in (signal.SIGALRM,signal.SIGINT,signal.SIGTERM)}
+    signal.setitimer(signal.ITIMER_REAL,seconds)
+    try: yield
+    finally:
+        signal.setitimer(signal.ITIMER_REAL,0)
+        for sig,handler in old.items(): signal.signal(sig,handler)
 
 def main(argv=None):
     global STOP_REQUESTED
@@ -1602,6 +1930,8 @@ def main(argv=None):
     p.add_argument("--reviewed-commit",default="")
     p.add_argument("--reviewed-source-sha256",default="")
     p.add_argument("--reviewed-runtime-image",default="")
+    p.add_argument("--reviewed-server-version",type=int,default=0)
+    p.add_argument("--reviewed-server-baseline-sha256",default="")
     p.add_argument("--ca-file",default="")
     p.add_argument("--ca-sha256",default="")
     p.add_argument("--evidence-root",default="")
@@ -1627,10 +1957,12 @@ def main(argv=None):
             require(not any((args.confirmed_definition_safety_and_privileged_access,args.approved_structural_run,
                              args.approved_inventory_sha256,args.approved_metadata_sha256,args.approved_status_sha256,
                              args.confirmed_prior_clean_exit)),"approval_required")
-        check_environment(os.environ)
-        check_runtime()
-        ca=check_ca(args.ca_file,args.ca_sha256)
-        prov=provenance(args.reviewed_commit,args.reviewed_source_sha256,args.reviewed_runtime_image,args.ca_sha256)
+        with preconnection_deadline(15):
+            check_environment(os.environ)
+            check_runtime()
+            ca=check_ca(args.ca_file,args.ca_sha256)
+            prov=provenance(args.reviewed_commit,args.reviewed_source_sha256,args.reviewed_runtime_image,args.ca_sha256,
+                            args.reviewed_server_version,args.reviewed_server_baseline_sha256)
         require(sys.stdin.isatty() and sys.stderr.isatty(),"credentials_unavailable")
         def interrupted(_sig,_frame):
             global STOP_REQUESTED
@@ -1652,10 +1984,12 @@ def main(argv=None):
         folderfd=bounded_open(rootfd,run_id,create=True)
         # Fixed generated receipt only, no operator path or metadata.
         print("Private run receipt:",run_id,flush=True)
-        with warnings.catch_warnings():
+        require(not STOP_REQUESTED,"operator_interrupted")
+        with preconnection_deadline(120), warnings.catch_warnings():
             warnings.simplefilter("error",getpass.GetPassWarning)
             password=getpass.getpass("DEV database password (not logged): ")
-        require(bool(password) and not STOP_REQUESTED,"credentials_unavailable")
+        require(not STOP_REQUESTED,"operator_interrupted")
+        require(bool(password),"credentials_unavailable")
         ok=execute_collection(password,ca,args.ca_sha256,folderfd,run_id,args.stage,prov,
             args.approved_inventory_sha256 or None,args.confirmed_definition_safety_and_privileged_access)
         print("Metadata collected; HOLD for independent review." if ok else

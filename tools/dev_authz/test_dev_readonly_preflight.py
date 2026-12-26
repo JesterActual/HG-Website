@@ -10,7 +10,7 @@ import signal
 import tempfile
 import time
 import unittest
-from datetime import datetime
+from datetime import datetime, timezone
 from types import SimpleNamespace as NS
 from unittest.mock import patch, Mock
 
@@ -20,7 +20,7 @@ TAG="hg-preflight97-"+"a"*32
 STAMP="2026-12-26T17:00:00+00:00"
 FP="b"*64
 PW="synthetic-not-a-real-credential"
-PROV={"reviewed_commit":"a"*40,"source_sha256":FP,"fixture":True}
+PROV={"reviewed_commit":"a"*40,"source_sha256":FP,"fixture":True,"reviewed_server_version":160016}
 
 def record(key,**kw):
     return {name:kw.get(name,None if kind.startswith("?") else {"s":"x","i":0,"b":False}[kind[-1]])
@@ -36,6 +36,25 @@ def defaults():
     return "("+" ".join(nodes)+")"
 
 def recount(d):
+    roles={r["oid"]:r for r in d["roles"]}
+    implicit=next(r["oid"] for r in roles.values() if r["name"]=="pg_database_owner")
+    edges=d["memberships"]+[dict(role=implicit,member=d["database"][0]["owner"],inherit=True,set_role=True,admin=False)]
+    def reached(start,flag):
+        seen={start}
+        while True:
+            more={m["role"] for m in edges if m["member"] in seen and (flag is None or m[flag])}
+            if more<=seen: return seen
+            seen|=more
+    d["role_paths"]=[]
+    for oid,r in roles.items():
+        members=reached(oid,None)
+        inherited=reached(oid,"inherit")
+        sets=reached(oid,"set_role")
+        admin={m["role"] for m in edges if m["member"] in members and m["admin"]}-{oid}
+        for target in roles:
+            d["role_paths"].append(record("role_paths",role=oid,target=target,
+                member=r["super"] or target in members,inherit=r["super"] or target in inherited,
+                set_role=r["super"] or target in sets,admin=r["super"] or target in admin))
     d["graph_counts"]=[record("graph_counts",**{k:len(d[k]) for k,_ in p.QUERIES["graph_counts"].fields})]
     return d
 
@@ -44,36 +63,49 @@ def fixture():
     args=" ".join(map(str,p.ARG_OIDS))
     d["rpc"]=[record("rpc",oid=12,owner="postgres",owner_oid=1,language="plpgsql",return_oid=3802,
         kind="f",volatility="v",definer=True,set_return=False,nargs=7,defaults=5,parallel="u",
-        empty_search_path=True,args=args,raw_defaults=defaults(),namespace_oid=2200,raw_acl="{postgres=X/postgres}",
-        acl_count=1,schema_acl="{postgres=UC/postgres,=U/postgres}",schema_owner=1,schema_acl_count=2)]
+        empty_search_path=True,args=args,raw_defaults=defaults(),namespace_oid=2200,raw_acl="{postgres=X*/postgres}",
+        acl_count=1,schema_acl="{postgres=U/postgres,=U/postgres}",schema_owner=1,schema_acl_count=2)]
     d["rpc_acl"]=[record("rpc_acl",grantor=1,grantee=1,privilege="EXECUTE",grantable=True)]
     d["schema_acl"]=[record("schema_acl",grantor=1,grantee=1,privilege="USAGE"),
                      record("schema_acl",grantor=1,grantee=0,privilege="USAGE")]
     d["roles"]=[record("roles",oid=i,name=name,rpc_execute=(i==1),schema_usage=True,login=i==1,
                               rpc_grant=i==1,schema_usage_grant=i==1,schema_create_grant=i==1)
-        for i,name in enumerate(("postgres","anon","authenticated","service_role","authenticator","pg_database_owner","custom","pg_read_all_data","pg_write_all_data"),1)]
+        for i,name in enumerate(("postgres","anon","authenticated","service_role","authenticator","pg_database_owner","custom","pg_read_all_data","pg_write_all_data","pg_execute_server_program","pg_read_server_files","pg_write_server_files"),1)]
     d["database"]=[record("database",oid=500,owner=1)]
+    d["server_version"]=[record("server_version",version=160016)]
     d["relations"]=[record("relations",name=t,oid=i,owner=1,schema_owner=1,kind="r",persistence="p")
                      for i,t in enumerate(p.TABLES,100)]
     d["relation_catalog"]=[record("relation_catalog",oid=r["oid"],schema=r["name"].split(".")[0],
                               name=r["name"].split(".")[1],kind="r",persistence="p",owner=1) for r in d["relations"]]
-    d["relation_catalog"].append(record("relation_catalog",oid=200,schema="app_private",name="audit_seq",kind="S",owner=1))
+    d["relation_catalog"].append(record("relation_catalog",oid=200,schema="app_private",name="audit_seq",kind="S",owner=1,persistence="p"))
     d["columns"]=[record("columns",relation=t,number=i,name=c,type_oid=20,typmod="-1",identity="",generated="")
                   for t,n in p.REQUIRED_COLUMNS.items() for i,c in enumerate(n.split(),1)]
     for c in d["columns"]:
         if c["relation"]=="app_private.permission_audit_events" and c["name"]=="id":
             c.update(identity="a")
-            d["sequences"]=[record("sequences",oid=200,relation=c["relation"],column=c["number"],dependency="i",cache=1)]
+            d["sequences"]=[record("sequences",oid=200,schema="app_private",name="audit_seq",relation=c["relation"],column=c["number"],dependency="i",cache=1)]
     d["sequence_catalog"]=[record("sequence_catalog",oid=200,type=20,cache=1)]
     d["enums"]=[record("enums",type=t,order=str(i),label=v) for i,(t,v) in enumerate(
         (("factor_type","totp"),("factor_status","verified"),("factor_status","unverified")))]
-    d["table_rights"]=[record("table_rights",relation=t,role=r["oid"],usage=r["name"] in ("pg_read_all_data","pg_write_all_data"),
-        select=r["name"]=="pg_read_all_data",insert=r["name"]=="pg_write_all_data",update=r["name"]=="pg_write_all_data",
-        delete=r["name"]=="pg_write_all_data") for t in p.TABLES for r in d["roles"]]
-    d["column_rights"]=[record("column_rights",relation=c["relation"],role=r["oid"],column=c["number"],
-        select=r["name"]=="pg_read_all_data",insert=r["name"]=="pg_write_all_data",update=r["name"]=="pg_write_all_data")
-                         for c in d["columns"] for r in d["roles"]]
-    d["target_acl_counts"]=[record("target_acl_counts",relation=t,scope=k,column=0,count=0)
+    # Ordinary ACL, grant-option and PUBLIC schema rights are separate fixture facts.
+    for rel in d["relations"]:
+        rel["acl"]="{}"; rel["schema_acl"]="{}"
+        t=rel["name"]
+        if t.startswith("public."):
+            rel["schema_acl"]=d["rpc"][0]["schema_acl"]
+            for a in d["schema_acl"]:
+                d["target_acl"].append(record("target_acl",relation=t,scope="schema",column=0,**a))
+    for r in d["roles"]:
+        oid=r["oid"]; reader=r["name"]=="pg_read_all_data"; writer=r["name"]=="pg_write_all_data"
+        for t in p.TABLES:
+            d["table_rights"].append(record("table_rights",relation=t,role=oid,
+                usage=reader or writer or t.startswith("public."),select=reader,insert=writer,update=writer,delete=writer,
+                usage_grant=oid==1,create_grant=oid==1,**{k+"_grant":oid==1 for k in p.TABLE_PRIVS}))
+        for c in d["columns"]:
+            d["column_rights"].append(record("column_rights",relation=c["relation"],role=oid,column=c["number"],
+                select=reader,insert=writer,update=writer,**{k+"_grant":oid==1 for k in p.COLUMN_PRIVS}))
+    d["target_acl_counts"]=[record("target_acl_counts",relation=t,scope=k,column=0,
+                            count=len(d["schema_acl"]) if k=="schema" and t.startswith("public.") else 0)
                             for t in p.TABLES for k in ("table","schema")]
     d["target_acl_counts"] += [record("target_acl_counts",relation=c["relation"],scope="column",column=c["number"],count=0)
                             for c in d["columns"]]
@@ -83,12 +115,16 @@ def fixture():
                    record("routines",oid=14,schema="auth",name="jwt",owner=1,kind="f",language="sql",args="",return_oid=3802)]
     d["routine_catalog"]=[record("routine_catalog",oid=r["oid"],schema=r["schema"],name=r["name"],
         owner=1,language=r["language"],kind="f",return_oid=r["return_oid"],args=r["args"],definer=r["definer"],volatility=r["volatility"]) for r in d["routines"]]
-    for i,(oid,(name,inp,out)) in enumerate(p.BUILTIN_TYPES.items()):
-        inoid=1000+2*i; outoid=inoid+1
-        d["types"].append(record("types",oid=oid,schema="pg_catalog",name=name,kind="b",input=inoid,output=outoid))
-        for rid,rname in ((inoid,inp),(outoid,out)):
+    for oid,(name,inp,out) in p.BUILTIN_TYPES.items():
+        inoid,outoid=p.BUILTIN_IO_OIDS[oid]
+        category,length,byval,collation=p.BUILTIN_LAYOUT[oid]
+        d["types"].append(record("types",oid=oid,schema="pg_catalog",name=name,kind="b",input=inoid,output=outoid,
+            owner=10,namespace=11,defined=True,category=category,length=length,byval=byval,collation=collation))
+        for rid,rname,arg,ret in ((inoid,inp,2275,oid),(outoid,out,oid,2275)):
             d["routine_catalog"].append(record("routine_catalog",oid=rid,schema="pg_catalog",name=rname,
-                owner=1,language="internal",kind="f",return_oid=25,args="",internal_source=rname))
+                owner=10,language="internal",kind="f",return_oid=ret,args=str(arg),internal_source=rname,
+                namespace=11,language_oid=12,strict=True,parallel="s",volatility="i"))
+    d["types"].append(record("types",oid=2275,schema="pg_catalog",name="cstring",kind="p"))
     d["casts"]=[record("casts",oid=125,source=20,target=25,method="i")]
     d["catalog_ids"]=[record("catalog_ids",name=n,oid=i) for i,n in enumerate(sorted(p.CATALOG_CLASSES),3000)]
     ids={r["name"]:r["oid"] for r in d["catalog_ids"]}
@@ -329,6 +365,13 @@ class Tests(unittest.TestCase):
         self.code("privilege_incomplete",p.review_contract,d)
     def test_predefined_data_roles_schema_usage_without_explicit_grant(self):
         d=fixture(); d["schema_acl"].pop(); d["rpc"][0]["schema_acl_count"]=1
+        d["rpc"][0]["schema_acl"]="{postgres=U/postgres}"
+        next(r for r in d["relations"] if r["name"].startswith("public."))["schema_acl"]=d["rpc"][0]["schema_acl"]
+        d["target_acl"]=[a for a in d["target_acl"] if a["grantee"]!=0]
+        for a in d["target_acl_counts"]:
+            if a["relation"].startswith("public.") and a["scope"]=="schema": a["count"]=1
+        for a in d["table_rights"]:
+            if a["relation"].startswith("public."): a["usage"]=a["role"] in (1,8,9)
         for r in d["roles"]: r["schema_usage"]=r["name"] in ("postgres","pg_read_all_data","pg_write_all_data")
         p.review_contract(d)
     def test_public_exec_denied(self):
@@ -345,7 +388,7 @@ class Tests(unittest.TestCase):
         self.code("privilege_exposed",p.review_contract,recount(d))
     def test_privileged_custom_and_platform_roles_reported(self):
         d=fixture(); d["rpc_acl"].append(record("rpc_acl",grantor=1,grantee=4,privilege="EXECUTE"))
-        d["rpc"][0]["acl_count"]=2; d["roles"][3]["rpc_execute"]=True
+        d["rpc"][0]["acl_count"]=2; d["rpc"][0]["raw_acl"]="{postgres=X*/postgres,service_role=X/postgres}"; d["roles"][3]["rpc_execute"]=True
         d["memberships"]=[record("memberships",role=4,member=5,grantor=1,set_role=True)]
         result=p.review_contract(recount(d))["privileges"]
         self.assertEqual(next(r for r in result if r["role"]=="authenticator")["set_execute_roles"],[4])
@@ -364,6 +407,7 @@ class Tests(unittest.TestCase):
         d=fixture(); ids={r["name"]:r["oid"] for r in d["catalog_ids"]}
         d["dependencies"].append(record("dependencies",**{"class":ids["pg_type"],"object":20,
             "refclass":ids["pg_extension"],"refobject":900,"kind":"n"}))
+        d["extensions"]=[record("extensions",oid=900,name="synthetic",version="1",schema="public")]
         dep=p.review_contract(recount(d))["dependencies"]
         self.assertIn((ids["pg_extension"],900),dep["unclassified_oid_pairs"])
         self.assertIn(200,dep["referenced_sequences"])
@@ -416,10 +460,15 @@ class Tests(unittest.TestCase):
             self.code("evidence_failed",p.evidence_root,str(child))
     def test_prior_metadata_and_status_receipt(self):
         with private_folder() as (fd,_,_):
-            d=fixture(); digest=p.inventory_digest(d)
-            md=p.private_write(fd,"metadata.private.json",{"run_id":TAG,"stage":"structural","provenance":PROV,
-                "catalogs":d,"inventory_sha256":digest})
-            sd=p.private_write(fd,"status.json",{"run_id":TAG,"stage":"structural","provenance":PROV,
+            c=Fake()
+            r=p.session_work("collect",TAG,PW,"/ca",FP,fd,None,lambda _:None,"structural",PROV,connector=lambda *a:c)
+            digest=r["inventory_sha256"]; md=r["value"]
+            collect=make_phase("collect",TAG,fd,write=False); collect["report"]=r
+            verify=make_phase("verify",TAG,fd)
+            sd=p.private_write(fd,"status.json",{"run_id":TAG,"stage":"structural","project":p.PROJECT,
+                "provenance":PROV,"time_utc":datetime.now(timezone.utc).isoformat(),
+                "approved_prior_inventory_sha256":None,"collection":collect,"verification":verify,
+                "cleanup_disposition":"EXACT_IDENTITY_ABSENT","requires_human_review":True,
                 "status":"STRUCTURAL_PENDING_REVIEW","metadata_sha256":md,"inventory_sha256":digest,
                 "failure_categories":[],"cleanup_failure_categories":[],"exact_backend_absence_verified":True,
                 "live_authorization_test_approved":False})
@@ -427,8 +476,8 @@ class Tests(unittest.TestCase):
             self.code("inventory_drift",p.validate_prior,fd,TAG,digest,md,FP,PROV)
             self.code("inventory_drift",p.validate_prior,fd,TAG,digest,md,sd,{"other":"value"})
     def test_provenance_source_mismatch(self):
-        self.code("provenance_mismatch",p.provenance,"a"*40,FP,"sha256:"+FP,FP)
-        a=p.provenance("a"*40,p.source_digest(),"sha256:"+FP,FP)
+        self.code("provenance_mismatch",p.provenance,"a"*40,FP,"sha256:"+FP,FP,160016,FP)
+        a=p.provenance("a"*40,p.source_digest(),"sha256:"+FP,FP,160016,FP)
         self.assertEqual(a["query_inventory_sha256"],p.query_digest())
     def test_exact_absence_fresh_tx_and_no_tag_only(self):
         c=Fake(tag=TAG+"-verify"); c.absence=[1,0]
@@ -495,6 +544,148 @@ class Tests(unittest.TestCase):
             with private_folder() as (fd,path,_):
                 self.assertFalse(p.execute_collection(PW,"/ca",FP,fd,TAG,"structural",PROV,supervisor=supervisor,evidence=fake_evidence))
                 self.assertEqual(json.loads((path/"status.json").read_text())["status"],"HOLD")
+
+class Step99Tests(unittest.TestCase):
+    code=Tests.code
+    def test_99_exact_io_contract(self):
+        for field,value in (("owner",99),("args",""),("return_oid",25),("language_oid",99),
+                            ("strict",False),("parallel","u"),("has_binary",True),("defaults",1)):
+            d=fixture()
+            row=next(r for r in d["routine_catalog"] if r["oid"]==2952)
+            row[field]=value
+            # Missing return type/arg can produce dependency rejection earlier.
+            self.code("deparse_unproven",p.approve_definition,d,p.inventory_digest(d),True)
+    def test_99_exact_type_layout_and_oid(self):
+        for field,value in (("owner",1),("input",47),("namespace",99),("defined",False),("length","8"),("byval",True)):
+            d=fixture(); next(t for t in d["types"] if t["oid"]==25)[field]=value
+            self.code("deparse_unproven",p.approve_definition,d,p.inventory_digest(d),True)
+    def test_99_server_version_drift_denies_definition(self):
+        c=Fake(); old=p.inventory_digest(c.data); c.info.server_version=160017
+        c.data["server_version"][0]["version"]=160017
+        p.start_readonly(c)
+        self.code("inventory_drift",p.collect_catalogs,c,stage="definition",approved_digest=old,approved=True)
+        self.assertNotIn(p.DEFINITION_QUERIES["rpc_definition"].sql,[q for q,_ in c.calls])
+        c=Fake(); c.info.server_version=160017
+        r=p.session_work("collect",TAG,PW,"/ca",FP,-1,None,lambda _:None,"structural",PROV,connector=lambda *a:c)
+        self.assertEqual(r["failure"],"unsupported_server"); self.assertTrue(r["closed"])
+        self.assertNotIn(p.BEGIN,[q for q,_ in c.calls])
+    def test_99_set_reachable_attributes(self):
+        for k in ("create_role","create_db","replication","bypass_rls"):
+            d=fixture(); d["roles"][6][k]=True
+            d["memberships"]=[record("memberships",role=7,member=2,grantor=1,set_role=True)]
+            self.code("privilege_exposed",p.review_contract,recount(d))
+    def test_99_sensitive_role_via_inherit_and_set(self):
+        for via_set in (False,True):
+            d=fixture()
+            d["memberships"]=[record("memberships",role=10,member=7 if via_set else 2,grantor=1,inherit=True)]
+            if via_set: d["memberships"].append(record("memberships",role=7,member=2,grantor=1,set_role=True))
+            self.code("privilege_exposed",p.review_contract,recount(d))
+    def test_99_admin_via_no_inherit_no_set(self):
+        d=fixture(); d["memberships"]=[record("memberships",role=7,member=2,grantor=1),
+            record("memberships",role=4,member=7,grantor=1,admin=True)]
+        self.code("privilege_exposed",p.review_contract,recount(d))
+    def test_99_independent_role_path_inconsistency(self):
+        for key in ("member","inherit","set_role","admin"):
+            d=fixture(); d["role_paths"][0][key]=not d["role_paths"][0][key]
+            self.code("privilege_incomplete",p.review_contract,d)
+        d=fixture(); d["role_paths"].pop(); self.code("privilege_incomplete",p.review_contract,d)
+    def test_99_all_target_grant_option_and_create_mismatch(self):
+        for scope,fields in (("table_rights",("usage_grant","create_grant","create",*(k+"_grant" for k in p.TABLE_PRIVS))),
+                             ("column_rights",tuple(k+"_grant" for k in p.COLUMN_PRIVS))):
+            for key in fields:
+                d=fixture(); d[scope][0][key]=not d[scope][0][key]
+                self.code("privilege_incomplete",p.review_contract,d)
+    def test_99_raw_acl_and_public_grant_option(self):
+        d=fixture(); d["relations"][0]["acl"]="{anon=r*/postgres}"
+        self.code("privilege_incomplete",p.review_contract,d)
+        d=fixture(); t=d["relations"][0]["name"]
+        d["target_acl"].append(record("target_acl",relation=t,scope="table",column=0,
+            grantor=1,grantee=0,privilege="SELECT",grantable=True))
+        d["target_acl_counts"][0]["count"]=1
+        self.code("privilege_incomplete",p.review_contract,d)
+    def test_99_acl_grant_option_positive_and_independent_false(self):
+        d=fixture(); t=d["relations"][0]["name"]
+        d["relations"][0]["acl"]="{anon=r*/postgres}"
+        d["target_acl"].append(record("target_acl",relation=t,scope="table",column=0,
+            grantor=1,grantee=2,privilege="SELECT",grantable=True))
+        d["target_acl_counts"][0]["count"]=1
+        for row in d["table_rights"]+d["column_rights"]:
+            if row["relation"]==t and row["role"]==2: row.update(select=True,select_grant=True)
+        p.review_contract(d)
+        next(row for row in d["table_rights"] if row["relation"]==t and row["role"]==2)["select_grant"]=False
+        self.code("privilege_incomplete",p.review_contract,d)
+    def test_99_fk_and_trigger_pointer_rejection(self):
+        d=fixture(); d["constraints"]=[record("constraints",oid=910,relation=100,referenced=9999,kind="f")]
+        self.code("dependency_unresolved",p.review_contract,recount(d))
+        d=fixture(); d["triggers"]=[record("triggers",oid=911,relation=p.TABLES[0],function=13,constraint_relation=9999)]
+        self.code("dependency_unresolved",p.review_contract,recount(d))
+        d=fixture(); d["relation_catalog"][0]["owner"]=7
+        self.code("dependency_unresolved",p.review_contract,d)
+    def test_99_fk_anchor_without_pg_depend_edge(self):
+        d=fixture(); d["relation_catalog"].append(record("relation_catalog",oid=9999,schema="public",name="extra",kind="r",persistence="p",owner=1))
+        d["constraints"]=[record("constraints",oid=910,relation=100,referenced=9999,kind="f")]
+        dep=p.review_contract(recount(d))["dependencies"]
+        self.assertIn(9999,dep["additional_relation_review_required"])
+    def test_99_shared_owner_and_scope_count(self):
+        d=fixture(); ids={r["name"]:r["oid"] for r in d["catalog_ids"]}
+        d["shared_dependencies"]=[record("shared_dependencies",database=500,**{"class":ids["pg_class"]},
+            object=100,refclass=ids["pg_authid"],refobject=7,kind="o")]
+        self.code("dependency_unresolved",p.review_contract,recount(d))
+        d=fixture(); d["graph_counts"][0]["triggers"]=1
+        self.code("dependency_unresolved",p.review_contract,d)
+    def test_99_prior_receipt_contradictions(self):
+        import hashlib
+        from copy import deepcopy
+        with private_folder() as (fd,path,_):
+            c=Fake()
+            r=p.session_work("collect",TAG,PW,"/ca",FP,fd,None,lambda _:None,"structural",PROV,connector=lambda *a:c)
+            digest=r["inventory_sha256"]; meta=json.loads((path/"metadata.private.json").read_text())
+            collect=make_phase("collect",TAG,fd,write=False); collect["report"]=r
+            verify=make_phase("verify",TAG,fd)
+            status={"run_id":TAG,"stage":"structural","project":p.PROJECT,"provenance":PROV,
+                "time_utc":datetime.now(timezone.utc).isoformat(),"approved_prior_inventory_sha256":None,
+                "collection":collect,"verification":verify,"cleanup_disposition":"EXACT_IDENTITY_ABSENT",
+                "requires_human_review":True,"status":"STRUCTURAL_PENDING_REVIEW",
+                "metadata_sha256":r["value"],"inventory_sha256":digest,"failure_categories":[],
+                "cleanup_failure_categories":[],"exact_backend_absence_verified":True,"live_authorization_test_approved":False}
+            for mutate in (
+                lambda m,s:m.update(project="wrong"),lambda m,s:m.update(server_version=170000),
+                lambda m,s:m["session"].update(collector_closed=False),
+                lambda m,s:s["collection"].update(worker_reaped=False),
+                lambda m,s:s["collection"]["report"].update(rollback_ack_idle=False),
+                lambda m,s:s["verification"].update(identity=(117,STAMP,TAG+"-verify")),
+                lambda m,s:s["verification"]["report"].update(inventory_sha256=FP),
+                lambda m,s:m.update(analysis={}),lambda m,s:s.pop("collection"),
+            ):
+                m,st=deepcopy(meta),deepcopy(status); mutate(m,st)
+                raw=p.canon(m); md=hashlib.sha256(raw).hexdigest(); st["metadata_sha256"]=md
+                statraw=p.canon(st); sd=hashlib.sha256(statraw).hexdigest()
+                with patch.object(p,"private_read",side_effect=[raw,statraw]):
+                    with self.assertRaises(p.Blocked): p.validate_prior(fd,TAG,digest,md,sd,PROV)
+    def test_99_finalization_failure_preserves_categories(self):
+        def supervisor(phase,tag,pw,ca,sha,fd,*args):
+            return make_phase(phase,tag,fd,fail="query_failed" if phase=="collect" else "backend_present",
+                              cleanup=("cleanup_uncertain",) if phase=="collect" else ())
+        def evidence(*args): raise p.Blocked("evidence_failed")
+        with private_folder() as (fd,_,_),contextlib.redirect_stderr(io.StringIO()) as err:
+            self.assertFalse(p.execute_collection(PW,"/ca",FP,fd,TAG,"structural",PROV,supervisor=supervisor,evidence=evidence))
+            for word in ("query_failed","backend_present","cleanup_uncertain","evidence_failed"):
+                self.assertIn(word,err.getvalue())
+            self.assertNotIn(PW,err.getvalue())
+    def test_99_preconnection_interrupt_and_deadline(self):
+        for sig,code in ((signal.SIGINT,"operator_interrupted"),(signal.SIGTERM,"operator_interrupted"),
+                         (signal.SIGALRM,"deadline_exceeded")):
+            with self.assertRaises(p.Blocked) as cm:
+                with p.preconnection_deadline(1): signal.raise_signal(sig)
+            self.assertEqual(cm.exception.code,code)
+    def test_99_cancellation_before_start(self):
+        def interrupted(*args,**kw): p.STOP_REQUESTED=True
+        try:
+            with private_folder() as (fd,_,_),patch.object(p,"send_folder",side_effect=interrupted),patch.object(p,"STOP_GRACE",.1):
+                t=p.supervise("collect",TAG,PW,"/ca",FP,fd,None,"structural",PROV,entry=stub_worker)
+                self.assertFalse(t["start_sent"]); self.assertTrue(t["worker_reaped"])
+                self.assertEqual(t["supervisor_failure"],"operator_interrupted")
+        finally: p.STOP_REQUESTED=False
 
 # Harmless spawned IPC fixtures only. Never call connector or session_work.
 def stub_worker(ch,phase,tag,password,ca,sha,*args):
