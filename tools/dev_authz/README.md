@@ -264,3 +264,46 @@ Supabase connection, EXECUTE grant, administrative write activation, or
 production modification. The new real database cases and image runtime
 require separate approval and local evidence; no hard-kill rollback ACK or
 guarantee of nontransactional side-effect rollback is implied.
+
+## Step 50d.89 — reviewed runtime lock accessibility (offline correction)
+
+The Step 50d.88 operator regression at reviewed head
+`97b298348c39cfba9f230c80b2b0a39d845f4f59` built the locked image and
+installed the hash-verified wheels; the root build-stage hash check and
+pip check passed. The runtime stopped during initial fixture setup, before
+the probe's first fixture connection, at `Reviewed runtime lock missing`.
+The previous exception handler used that message for every OSError,
+including permission failures. The exact filesystem cause was not captured:
+the former recipe relied on implicit directory creation during COPY of a
+0444 file, and never checked access with the eventual unprivileged identity.
+
+The correction explicitly creates the root-owned 0755 lock directory before
+COPY, explicitly sets the lock owner to 0:0 and mode to 0444, and adds a final
+fail-closed build-stage check **after** USER 65534:65534. The gate checks
+effective UID:GID, /opt traversal and non-writability, expected directory/file
+ownership and modes, directory traversal, lock readability/non-writability
+and the exact SHA-256 again as the unprivileged identity. The root-stage hash
+check and hash-locked binary-wheel install remain. A failed gate stops the
+build before the harness creates database resources. The runtime independently
+reads and hashes the same path on connection preparation; no host lock mount,
+privilege elevation, alternate path or hash bypass is introduced.
+
+Fixed, sanitized diagnostics now differentiate a missing lock, denied access,
+other read failures and byte mismatch. The DEV connection helper preserves
+the fixed lock category while retaining generic handling of unexpected
+runtime errors; the supervised worker still reports generic failure and never
+transmits filesystem or driver error text. Driver import/connection cannot
+proceed after a failed lock check.
+
+Offline validation: 99 runner/worker/metadata tests plus 11 builder-parser
+fixtures (110 total), Bash parse, five Python compilations, and parse-only
+checks of all three Dockerfile RUN shell instructions. New tests cover recipe
+ordering, the unprivileged gate and exact hash, missing/denied/other read
+errors, and rejection before driver verification/connection. Lock bytes,
+Python and PostgreSQL image manifest digests, wheel hashes, the probe shell,
+synthetic probe source and the separately reviewed PR #52 SQL artifact are
+unchanged. No image build, container launch, integration harness execution,
+authorization SQL execution, Supabase access, grants, administrative writes
+or production modification occurred in Step 50d.89. The actual runtime
+permission fix is pending a separately approved local build and complete
+expanded regression at the next exact reviewed head.

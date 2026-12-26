@@ -724,13 +724,80 @@ class HardeningTests(unittest.TestCase):
         self.assertIn("python -m pip check",recipe)
         self.assertIn("USER 65534:65534",recipe)
 
+    def test_runtime_recipe_precreates_root_owned_traversable_directory(self):
+        recipe = Path(__file__).with_name("Dockerfile.review-runtime").read_text()
+        instructions = [line for line in recipe.splitlines()
+                        if line and not line.startswith("#")]
+        create = "RUN install -d -o 0 -g 0 -m 0755 /opt/hg-reviewed-runtime"
+        copy = "COPY --chown=0:0 --chmod=0444 requirements-live.lock " + str(mod.RUNTIME_LOCK_PATH)
+        self.assertLess(instructions.index(create), instructions.index(copy))
+        self.assertLess(instructions.index(copy), instructions.index("USER 65534:65534"))
+
+    def test_runtime_recipe_final_gate_checks_unprivileged_access_and_hash(self):
+        recipe = Path(__file__).with_name("Dockerfile.review-runtime").read_text()
+        # Static recipe check only: never build or invoke any RUN instruction.
+        instructions = [line for line in recipe.splitlines()
+                        if line and not line.startswith("#")]
+        user = instructions.index("USER 65534:65534")
+        gate_lines = instructions[user + 1:]
+        lock = str(mod.RUNTIME_LOCK_PATH)
+        expected = [
+            """RUN test "$(id -u):$(id -g)" = '65534:65534'""",
+            '&& test -x /opt && test ! -w /opt',
+            """&& test "$(stat -c '%u:%g:%a' /opt/hg-reviewed-runtime)" = '0:0:755'""",
+            '&& test -x /opt/hg-reviewed-runtime && test ! -w /opt/hg-reviewed-runtime',
+            f"""&& test "$(stat -c '%u:%g:%a' {lock})" = '0:0:444'""",
+            f'&& test -r {lock}',
+            f'&& test ! -w {lock}',
+            f"&& printf '%s  %s\\n' '{mod.RUNTIME_LOCK_SHA256}' {lock} | sha256sum -c -",
+        ]
+        # Check that continuation lines really belong to one fail-closed RUN.
+        self.assertTrue(all(line.endswith(" \\") for line in gate_lines[:-1]))
+        self.assertEqual([line.removesuffix(" \\").strip() for line in gate_lines], expected)
+        self.assertEqual(recipe.count(mod.RUNTIME_LOCK_SHA256), 2)
+
+    def assert_lock_read_error(self, error, expected):
+        with patch.object(mod.Path, "read_bytes", side_effect=error):
+            with self.assertRaises(mod.SafetyError) as caught:
+                mod.verify_runtime_lock()
+        self.assertEqual(str(caught.exception), expected)
+        self.assertTrue(caught.exception.__suppress_context__)
+
+    def test_runtime_lock_missing_diagnostic(self):
+        self.assert_lock_read_error(FileNotFoundError("private path"), "Reviewed runtime lock missing")
+
+    def test_runtime_lock_permission_diagnostic(self):
+        self.assert_lock_read_error(PermissionError("private path"), "Reviewed runtime lock access denied")
+
+    def test_runtime_lock_other_io_diagnostic(self):
+        self.assert_lock_read_error(OSError("private system detail"), "Reviewed runtime lock read failed")
+
     def test_missing_lock_blocks_before_driver_import(self):
         with TemporaryDirectory() as directory, patch.object(
                 mod,"RUNTIME_LOCK_PATH",Path(directory)/"missing"), patch.object(
-                mod,"verify_runtime") as verify:
-            with self.assertRaisesRegex(mod.SafetyError,"runtime unavailable"):
+                mod,"verify_runtime") as verify, patch(
+                "builtins.__import__", side_effect=AssertionError("driver import forbidden")) as importer:
+            with self.assertRaisesRegex(mod.SafetyError,"Reviewed runtime lock missing"):
                 mod.connect_dev("tag")
         verify.assert_not_called()
+        importer.assert_not_called()
+
+    def test_runtime_lock_failures_block_driver_and_connection(self):
+        driver, conninfo, conn = self.fake_driver()
+        for error, message in (
+                (PermissionError("private path"), "Reviewed runtime lock access denied"),
+                (OSError("private system detail"), "Reviewed runtime lock read failed"),
+                (None, "Reviewed runtime lock differs")):
+            with self.subTest(message=message), patch.dict(
+                    mod.sys.modules, {"psycopg": driver, "psycopg.conninfo": conninfo}), patch.object(
+                    mod.Path, "read_bytes", side_effect=error, return_value=b"modified"), patch.object(
+                    mod, "verify_runtime") as verify:
+                with self.assertRaises(mod.SafetyError) as caught:
+                    mod.connect_dev("tag")
+                self.assertEqual(str(caught.exception), message)
+                verify.assert_not_called()
+        driver.connect.assert_not_called()
+        conn.execute.assert_not_called()
 
 
 class VerifiedFailureTests(unittest.TestCase):

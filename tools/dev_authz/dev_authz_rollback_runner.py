@@ -360,8 +360,12 @@ def verify_runtime_lock() -> None:
     # is not image attestation: the operator must use the trusted built image.
     try:
         data = RUNTIME_LOCK_PATH.read_bytes()
-    except OSError:
+    except FileNotFoundError:
         raise SafetyError("Reviewed runtime lock missing") from None
+    except PermissionError:
+        raise SafetyError("Reviewed runtime lock access denied") from None
+    except OSError:
+        raise SafetyError("Reviewed runtime lock read failed") from None
     if hashlib.sha256(data).hexdigest() != RUNTIME_LOCK_SHA256:
         raise SafetyError("Reviewed runtime lock differs")
 
@@ -382,8 +386,15 @@ def verify_runtime(psycopg) -> None:
 
 
 def connect_dev(application_name: str, *, read_only: bool = False):
+    # The lock guard emits only fixed, sanitized diagnostics. Keep the exact
+    # category here; the worker protocol still emits a generic failure.
     try:
         verify_runtime_lock()
+    except SafetyError:
+        raise
+    except Exception:
+        raise SafetyError("Reviewed runtime unavailable or mismatched") from None
+    try:
         import psycopg
         from psycopg.conninfo import conninfo_to_dict
         verify_runtime(psycopg)
