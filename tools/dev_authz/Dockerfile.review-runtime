@@ -1,0 +1,24 @@
+# Reproducible runtime for the isolated probe and future separately approved DEV use.
+# Verified linux/amd64 child manifest from Step 50d.75; no mutable base tag.
+FROM python@sha256:139b4d7d7a59d354cc889099e972f4b3e1652b71ee03209024e74c76660d8ac7
+# Create a root-owned traversable directory before COPY; do not rely on
+# implicit directory permissions when copying a read-only file.
+RUN install -d -o 0 -g 0 -m 0755 /opt/hg-reviewed-runtime
+COPY --chown=0:0 --chmod=0444 requirements-live.lock /opt/hg-reviewed-runtime/requirements-live.lock
+RUN printf '%s  %s\n' 'e1241b65be82b20333f796a1322d044a1fea70a54ae1fed0c4c68f8e491ed090' /opt/hg-reviewed-runtime/requirements-live.lock | sha256sum -c - \
+    && PIP_CONFIG_FILE=/dev/null python -m pip --isolated install --no-cache-dir \
+        --index-url https://pypi.org/simple --only-binary=:all: --require-hashes \
+        -r /opt/hg-reviewed-runtime/requirements-live.lock \
+    && python -m pip check
+ENV PYTHONDONTWRITEBYTECODE=1 PYTHONNOUSERSITE=1
+USER 65534:65534
+# Build-time gate runs with the same unprivileged identity as the probe.
+# Fail the build if ownership, traversal, readability or content is wrong.
+RUN test "$(id -u):$(id -g)" = '65534:65534' \
+    && test -x /opt && test ! -w /opt \
+    && test "$(stat -c '%u:%g:%a' /opt/hg-reviewed-runtime)" = '0:0:755' \
+    && test -x /opt/hg-reviewed-runtime && test ! -w /opt/hg-reviewed-runtime \
+    && test "$(stat -c '%u:%g:%a' /opt/hg-reviewed-runtime/requirements-live.lock)" = '0:0:444' \
+    && test -r /opt/hg-reviewed-runtime/requirements-live.lock \
+    && test ! -w /opt/hg-reviewed-runtime/requirements-live.lock \
+    && printf '%s  %s\n' 'e1241b65be82b20333f796a1322d044a1fea70a54ae1fed0c4c68f8e491ed090' /opt/hg-reviewed-runtime/requirements-live.lock | sha256sum -c -

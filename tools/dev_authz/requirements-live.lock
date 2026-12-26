@@ -1,0 +1,5 @@
+# Reviewed Linux amd64, CPython 3.12 wheel hashes (Step 50d.75).
+# Use only with the pinned Python image and hash-enforced, wheel-only install.
+psycopg==3.2.9 --hash=sha256:01a8dadccdaac2123c916208c96e06631641c0566b22005493f09663c7a8d3b6
+psycopg-binary==3.2.9 --hash=sha256:76eddaf7fef1d0994e3d536ad48aa75034663d3a07f6f7e3e601105ae73aeff6
+typing-extensions==4.15.0 --hash=sha256:f0fa19c6845758ab08074a0cfa8b7aecb71c999ca73d62883bc25cc018c4e548

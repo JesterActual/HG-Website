@@ -202,3 +202,54 @@ the newly changed shell/build selection. A later separately approved
 local execution must revalidate compatibility of the hardened preflight
 and build invocation. No authorization SQL, Supabase access, grants,
 administrative writes or production changes are authorized.
+
+## Step 50d.86 — expanded regression acceptance criteria (not executed)
+
+The previously recorded five-scenario passes apply to earlier commits only.
+At the new reviewed head, the isolated probe also requires coherent snapshot
+and same-count drift, dummy fingerprint and denial, read-only rejection,
+retagged PID/start verification, supervised success and the exact verified
+division-by-zero failure, actual transaction-entry drift (no body submission,
+acknowledged rollback, independent restoration), and a connected watchdog
+timeout with a confirmed uncommitted synthetic write. The watchdog worker
+is deliberately reaped; an independent fresh read-only check must find its
+backend absent and the original row/privilege fingerprint unchanged. No
+explicit rollback acknowledgement is expected from a force-killed worker.
+The 8-second backend observation window is bounded by the existing server
+and outer phase timeouts; query failures are not retried. The final named
+Docker resource absence check and independent before/after inventory still
+apply, including preservation of unrelated resources and expected base
+image/build-cache retention. Only the approved, trusted local Docker
+environment may be used, and only after separate execution approval.
+
+## Step 50d.88 — operator regression blocked; cleanup verified
+
+On the trusted Windows Docker Desktop/WSL2 Ubuntu workstation, the operator
+checked out the exact PR #58 head
+`97b298348c39cfba9f230c80b2b0a39d845f4f59`, with a clean worktree and
+passing Bash syntax/local default Docker builder preflight. The pinned
+Python image built; the root-stage runtime-lock SHA-256 verification,
+hash-locked Psycopg 3.2.9 / psycopg-binary 3.2.9 / typing-extensions 4.15.0
+wheel install and pip check passed. The initial probe fixture connection
+was blocked by the runtime lock guard: `Reviewed runtime lock missing`.
+The harness returned 1; the log recording returned 0. No expanded synthetic
+scenario, transaction rollback, or connected watchdog result was reached.
+
+The harness reported named resources absent after cleanup. Independent
+operator screenshots of the default context showed zero containers, zero
+volumes, no temporary probe image, the same five pre-existing images
+(including unrelated project images and the pinned PostgreSQL base), the
+unchanged reviewed HEAD, and clean Git status. Expected base image/build
+cache retention is not a cleanup failure. No global prune was requested.
+This is evidence of a failed regression with successful resource cleanup,
+not a passing integration run or independent backend rollback proof.
+
+Step 50d.89 corrects the likely runtime-lock parent-directory access issue
+and the ambiguous error message. The exact permission failure was not
+independently observed because the old diagnostic grouped all OSError
+instances and the disposable image was cleaned up. Before retrying,
+review the new exact commit and approve the local execution separately.
+The next build must pass the final non-root access and hash gate. It must
+then pass every expanded scenario and all independent rollback/backend
+and Docker cleanup checks specified above. No authorization SQL or
+Supabase connection is permitted.
