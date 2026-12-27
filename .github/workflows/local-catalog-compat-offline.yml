@@ -1,0 +1,29 @@
+name: Local PostgreSQL catalog compatibility offline checks
+on:
+  push:
+    branches: [test/step-50d109-local-catalog-compatibility]
+    paths:
+      - "tools/dev_authz/catalog_compat/**"
+      - ".github/workflows/local-catalog-compat-offline.yml"
+  pull_request:
+    paths:
+      - "tools/dev_authz/catalog_compat/**"
+      - ".github/workflows/local-catalog-compat-offline.yml"
+permissions:
+  contents: read
+jobs:
+  offline-catalog-compat:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - name: Bash syntax only (do not run harness)
+        run: bash -n tools/dev_authz/catalog_compat/run_local_catalog_compat.sh
+      - name: Python syntax only (no driver or database)
+        run: python3 -m py_compile tools/dev_authz/catalog_compat/local_catalog_compat.py tools/dev_authz/catalog_compat/test_local_catalog_compat.py
+      - name: Offline mocked catalog compatibility tests only
+        working-directory: tools/dev_authz
+        run: python3 -m unittest discover -s catalog_compat -p 'test_*.py' -v
+      - name: Unchanged offline regression suite
+        working-directory: tools/dev_authz
+        run: python3 -m unittest -v test_dev_readonly_preflight.py test_dev_authz_rollback_runner.py test_verify_local_builder.py
