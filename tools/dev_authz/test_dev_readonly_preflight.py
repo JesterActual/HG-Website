@@ -61,9 +61,12 @@ def recount(d):
 def fixture():
     d={k:[] for k in p.STRUCTURAL_QUERIES}
     args=" ".join(map(str,p.ARG_OIDS))
+    config=r'{"search_path=\"\""}'
+    ns={"pg_catalog":11,"public":2200,"auth":16001,"app_private":16002}
     d["rpc"]=[record("rpc",oid=12,owner="postgres",owner_oid=1,language="plpgsql",return_oid=3802,
         kind="f",volatility="v",definer=True,set_return=False,nargs=7,defaults=5,parallel="u",
-        empty_search_path=True,args=args,raw_defaults=defaults(),namespace_oid=2200,raw_acl="{postgres=X*/postgres}",
+        empty_search_path=True,args=args,raw_defaults=defaults(),namespace_oid=2200,language_oid=16390,
+        config=config,cost="100",rows="0",raw_acl="{postgres=X*/postgres}",
         acl_count=1,schema_acl="{postgres=U/postgres,=U/postgres}",schema_owner=1,schema_acl_count=2)]
     d["rpc_acl"]=[record("rpc_acl",grantor=1,grantee=1,privilege="EXECUTE",grantable=True)]
     d["schema_acl"]=[record("schema_acl",grantor=1,grantee=1,privilege="USAGE"),
@@ -71,13 +74,22 @@ def fixture():
     d["roles"]=[record("roles",oid=i,name=name,rpc_execute=(i==1),schema_usage=True,login=i==1,
                               rpc_grant=i==1,schema_usage_grant=i==1,schema_create_grant=i==1)
         for i,name in enumerate(("postgres","anon","authenticated","service_role","authenticator","pg_database_owner","custom","pg_read_all_data","pg_write_all_data","pg_execute_server_program","pg_read_server_files","pg_write_server_files"),1)]
+    # Retain legacy synthetic fixture role IDs except the bootstrap owner.
+    d["roles"][9]["oid"]=4572
+    d["roles"].append(record("roles",oid=10,name="bootstrap_fixture",schema_usage=True))
+    d["roles"].append(record("roles",oid=16020,name="unprivileged_fixture",schema_usage=True))
+    d["namespaces"]=[record("namespaces",oid=oid,name=name,owner=10 if name=="pg_catalog" else 1)
+                     for name,oid in ns.items()]
+    d["languages"]=[record("languages",oid=12,name="internal"),record("languages",oid=13,name="c"),
+                    record("languages",oid=14,name="sql",trusted=True),
+                    record("languages",oid=16390,name="plpgsql",procedural=True,trusted=True,handler=16391)]
     d["database"]=[record("database",oid=500,owner=1)]
     d["server_version"]=[record("server_version",version=160016)]
-    d["relations"]=[record("relations",name=t,oid=i,owner=1,schema_owner=1,kind="r",persistence="p")
+    d["relations"]=[record("relations",name=t,oid=i,owner=1,schema_owner=1,kind="r",persistence="p",namespace_oid=ns[t.split(".")[0]])
                      for i,t in enumerate(p.TABLES,100)]
     d["relation_catalog"]=[record("relation_catalog",oid=r["oid"],schema=r["name"].split(".")[0],
-                              name=r["name"].split(".")[1],kind="r",persistence="p",owner=1) for r in d["relations"]]
-    d["relation_catalog"].append(record("relation_catalog",oid=200,schema="app_private",name="audit_seq",kind="S",owner=1,persistence="p"))
+                              name=r["name"].split(".")[1],kind="r",persistence="p",owner=1,namespace=r["namespace_oid"]) for r in d["relations"]]
+    d["relation_catalog"].append(record("relation_catalog",oid=200,schema="app_private",name="audit_seq",kind="S",owner=1,persistence="p",namespace=ns["app_private"]))
     d["columns"]=[record("columns",relation=t,number=i,name=c,type_oid=20,typmod="-1",identity="",generated="")
                   for t,n in p.REQUIRED_COLUMNS.items() for i,c in enumerate(n.split(),1)]
     for c in d["columns"]:
@@ -85,6 +97,16 @@ def fixture():
             c.update(identity="a")
             d["sequences"]=[record("sequences",oid=200,schema="app_private",name="audit_seq",relation=c["relation"],column=c["number"],dependency="i",cache=1)]
     d["sequence_catalog"]=[record("sequence_catalog",oid=200,type=20,cache=1)]
+    rel_ids={r["name"]:r["oid"] for r in d["relations"]}
+    d["dependency_columns"]=[record("dependency_columns",relation=rel_ids[c["relation"]],
+            column=c["number"],type=c["type_oid"],identity=c["identity"]) for c in d["columns"]]
+    # Realistic positive ordinary index relationship; independent scope copy.
+    d["relation_catalog"].append(record("relation_catalog",oid=300,schema="auth",name="users_id_idx",
+        kind="i",owner=1,persistence="p",namespace=ns["auth"]))
+    d["index_catalog"]=[record("index_catalog",oid=300,relation=100,valid=True,ready=True,unique=True,
+        columns="1",keys=1,attributes=1,live=True)]
+    d["indexes"]=[record("indexes",oid=300,relation="auth.users",relation_oid=100,
+        valid=True,ready=True,unique=True,columns="1",opclasses="3124",collations="0")]
     d["enums"]=[record("enums",type=t,order=str(i),label=v) for i,(t,v) in enumerate(
         (("factor_type","totp"),("factor_status","verified"),("factor_status","unverified")))]
     # Ordinary ACL, grant-option and PUBLIC schema rights are separate fixture facts.
@@ -110,29 +132,67 @@ def fixture():
     d["target_acl_counts"] += [record("target_acl_counts",relation=c["relation"],scope="column",column=c["number"],count=0)
                             for c in d["columns"]]
     d["routines"]=[record("routines",oid=12,schema="public",name="hg_admin_change_authorization",
-                        owner=1,kind="f",language="plpgsql",args=args,return_oid=3802,raw_defaults=defaults(),definer=True,volatility="v"),
-                   record("routines",oid=13,schema="auth",name="uid",owner=1,kind="f",language="sql",args="",return_oid=2950),
-                   record("routines",oid=14,schema="auth",name="jwt",owner=1,kind="f",language="sql",args="",return_oid=3802)]
-    d["routine_catalog"]=[record("routine_catalog",oid=r["oid"],schema=r["schema"],name=r["name"],
-        owner=1,language=r["language"],kind="f",return_oid=r["return_oid"],args=r["args"],definer=r["definer"],volatility=r["volatility"]) for r in d["routines"]]
-    for oid,(name,inp,out) in p.BUILTIN_TYPES.items():
-        inoid,outoid=p.BUILTIN_IO_OIDS[oid]
-        category,length,byval,collation=p.BUILTIN_LAYOUT[oid]
-        d["types"].append(record("types",oid=oid,schema="pg_catalog",name=name,kind="b",input=inoid,output=outoid,
+                        owner=1,kind="f",language="plpgsql",args=args,return_oid=3802,raw_defaults=defaults(),definer=True,volatility="v",
+                        namespace=2200,language_oid=16390,config=config,parallel="u",nargs=7,defaults=5,cost="100",rows="0"),
+                   record("routines",oid=13,schema="auth",name="uid",owner=1,kind="f",language="sql",args="",return_oid=2950,
+                          namespace=ns["auth"],language_oid=14,parallel="s",volatility="s",cost="100",rows="0"),
+                   record("routines",oid=14,schema="auth",name="jwt",owner=1,kind="f",language="sql",args="",return_oid=3802,
+                          namespace=ns["auth"],language_oid=14,parallel="s",volatility="s",cost="100",rows="0")]
+    d["routine_catalog"]=[record("routine_catalog",**r,has_binary=r["raw_binary"] is not None,
+        has_sql_body=r["raw_sql_body"] is not None) for r in d["routines"]]
+    d["routine_catalog"].append(record("routine_catalog",oid=16391,schema="pg_catalog",name="plpgsql_call_handler",
+        namespace=11,owner=10,language="c",language_oid=13,kind="f",return_oid=2280,args="",has_binary=True,
+        parallel="u",volatility="v",cost="1",rows="0"))
+    for oid,(name,inp,out) in {**p.BUILTIN_TYPES,2275:("cstring","cstring_in","cstring_out")}.items():
+        inoid,outoid={**p.BUILTIN_IO_OIDS,2275:(2292,2293)}[oid]
+        category,length,byval,collation={**p.BUILTIN_LAYOUT,2275:("P","-2",False,0)}[oid]
+        d["types"].append(record("types",oid=oid,schema="pg_catalog",name=name,kind="p" if oid==2275 else "b",input=inoid,output=outoid,
             owner=10,namespace=11,defined=True,category=category,length=length,byval=byval,collation=collation))
         for rid,rname,arg,ret in ((inoid,inp,2275,oid),(outoid,out,oid,2275)):
             d["routine_catalog"].append(record("routine_catalog",oid=rid,schema="pg_catalog",name=rname,
                 owner=10,language="internal",kind="f",return_oid=ret,args=str(arg),internal_source=rname,
-                namespace=11,language_oid=12,strict=True,parallel="s",volatility="i"))
-    d["types"].append(record("types",oid=2275,schema="pg_catalog",name="cstring",kind="p"))
+                namespace=11,language_oid=12,strict=True,parallel="s",volatility="i",nargs=1,cost="1",rows="0"))
+    d["types"].append(record("types",oid=2279,schema="pg_catalog",name="trigger",kind="p",
+        namespace=11,owner=10,defined=True,category="P",length="4",byval=True))
+    d["types"].append(record("types",oid=2280,schema="pg_catalog",name="language_handler",kind="p",
+        namespace=11,owner=10,defined=True,category="P",length="4",byval=True))
     d["casts"]=[record("casts",oid=125,source=20,target=25,method="i")]
-    d["catalog_ids"]=[record("catalog_ids",name=n,oid=i) for i,n in enumerate(sorted(p.CATALOG_CLASSES),3000)]
+    d["catalog_ids"]=[record("catalog_ids",name=n,oid=i) for n,i in sorted(p.CATALOG_OIDS.items())]
     ids={r["name"]:r["oid"] for r in d["catalog_ids"]}
     d["dependencies"]=[record("dependencies",**{"class":ids["pg_class"],"object":100,
         "refclass":ids["pg_type"],"refobject":20,"kind":"n"}),
         record("dependencies",**{"class":ids["pg_class"],"object":200,
-        "refclass":ids["pg_class"],"refobject":107,"kind":"i"})]
+        "refclass":ids["pg_class"],"refobject":rel_ids["app_private.permission_audit_events"],"refsub":1,"kind":"i"}),
+        record("dependencies",**{"class":ids["pg_class"],"object":300,
+        "refclass":ids["pg_class"],"refobject":100,"refsub":1,"kind":"a"})]
     d["preload"]=[record("preload",shared="",session="",local="")]
+    return recount(d)
+
+def add_fk(d,*,external=False):
+    ref=9999 if external else 100
+    rel=101
+    idx=301 if external else 300
+    if external:
+        d["relation_catalog"].extend([
+            record("relation_catalog",oid=ref,schema="public",name="extra",kind="r",persistence="p",owner=1,namespace=2200),
+            record("relation_catalog",oid=idx,schema="public",name="extra_idx",kind="i",persistence="p",owner=1,namespace=2200)])
+        d["dependency_columns"].append(record("dependency_columns",relation=ref,column=1,type=20,identity=""))
+        d["index_catalog"].append(record("index_catalog",oid=idx,relation=ref,valid=True,ready=True,
+            unique=True,columns="1",keys=1,attributes=1,live=True))
+    d["constraints"].append(record("constraints",oid=910,relation=rel,referenced=ref,kind="f",
+        columns="{1}",referenced_columns="{1}",index_oid=idx,validated=True))
+    r=record("routines",oid=700,schema="pg_catalog",name="synthetic_ri_fixture",owner=10,kind="f",
+        language="internal",language_oid=12,namespace=11,args="",return_oid=2279,raw_source="synthetic_ri_fixture",
+        volatility="v",parallel="u",cost="1",rows="0")
+    d["routines"].append(r)
+    d["routine_catalog"].append(record("routine_catalog",**r,internal_source=r["raw_source"]))
+    d["triggers"].append(record("triggers",oid=911,relation=p.TABLES[1],function=700,
+        constraint_relation=ref,constraint_oid=910,index_oid=idx,internal=True))
+    cls=p.CATALOG_OIDS["pg_class"]; co=p.CATALOG_OIDS["pg_constraint"]; tr=p.CATALOG_OIDS["pg_trigger"]
+    for cl,obj,rc,ro,rs,k in ((co,910,cls,idx,0,"n"),(co,910,cls,rel,1,"a"),(co,910,cls,ref,1,"n"),
+                              (tr,911,co,910,0,"i")):
+        d["dependencies"].append(record("dependencies",**{"class":cl,"object":obj,
+            "refclass":rc,"refobject":ro,"refsub":rs,"kind":k}))
     return recount(d)
 
 class Cursor:
@@ -318,6 +378,7 @@ class Tests(unittest.TestCase):
     def test_arg_name_drift_blocks_before_definition(self):
         d=fixture(); old=p.inventory_digest(d); d["rpc"][0]["arg_names"]="{changed}"
         d["routines"][0]["arg_names"]="{changed}"
+        d["routine_catalog"][0]["arg_names"]="{changed}"
         c=Fake(data=d); p.start_readonly(c)
         self.code("inventory_drift",p.collect_catalogs,c,stage="definition",approved_digest=old,approved=True)
         self.assertNotIn(p.DEFINITION_QUERIES["rpc_definition"].sql,[q for q,_ in c.calls])
@@ -554,11 +615,11 @@ class Step99Tests(unittest.TestCase):
             row=next(r for r in d["routine_catalog"] if r["oid"]==2952)
             row[field]=value
             # Missing return type/arg can produce dependency rejection earlier.
-            self.code("deparse_unproven",p.approve_definition,d,p.inventory_digest(d),True)
+            self.code("dependency_unresolved" if field in ("owner","language_oid") else "deparse_unproven",p.approve_definition,d,p.inventory_digest(d),True)
     def test_99_exact_type_layout_and_oid(self):
         for field,value in (("owner",1),("input",47),("namespace",99),("defined",False),("length","8"),("byval",True)):
             d=fixture(); next(t for t in d["types"] if t["oid"]==25)[field]=value
-            self.code("deparse_unproven",p.approve_definition,d,p.inventory_digest(d),True)
+            self.code("dependency_unresolved" if field=="namespace" else "deparse_unproven",p.approve_definition,d,p.inventory_digest(d),True)
     def test_99_server_version_drift_denies_definition(self):
         c=Fake(); old=p.inventory_digest(c.data); c.info.server_version=160017
         c.data["server_version"][0]["version"]=160017
@@ -577,7 +638,7 @@ class Step99Tests(unittest.TestCase):
     def test_99_sensitive_role_via_inherit_and_set(self):
         for via_set in (False,True):
             d=fixture()
-            d["memberships"]=[record("memberships",role=10,member=7 if via_set else 2,grantor=1,inherit=True)]
+            d["memberships"]=[record("memberships",role=4572,member=7 if via_set else 2,grantor=1,inherit=True)]
             if via_set: d["memberships"].append(record("memberships",role=7,member=2,grantor=1,set_role=True))
             self.code("privilege_exposed",p.review_contract,recount(d))
     def test_99_admin_via_no_inherit_no_set(self):
@@ -622,8 +683,7 @@ class Step99Tests(unittest.TestCase):
         d=fixture(); d["relation_catalog"][0]["owner"]=7
         self.code("dependency_unresolved",p.review_contract,d)
     def test_99_fk_anchor_without_pg_depend_edge(self):
-        d=fixture(); d["relation_catalog"].append(record("relation_catalog",oid=9999,schema="public",name="extra",kind="r",persistence="p",owner=1))
-        d["constraints"]=[record("constraints",oid=910,relation=100,referenced=9999,kind="f")]
+        d=fixture(); add_fk(d,external=True)
         dep=p.review_contract(recount(d))["dependencies"]
         self.assertIn(9999,dep["additional_relation_review_required"])
     def test_99_shared_owner_and_scope_count(self):
@@ -648,12 +708,21 @@ class Step99Tests(unittest.TestCase):
                 "requires_human_review":True,"status":"STRUCTURAL_PENDING_REVIEW",
                 "metadata_sha256":r["value"],"inventory_sha256":digest,"failure_categories":[],
                 "cleanup_failure_categories":[],"exact_backend_absence_verified":True,"live_authorization_test_approved":False}
+            # Prove a positive receipt with a distinct backend, including a
+            # legitimately reused PID with a different backend-start instant.
+            for ident in ((118,STAMP,TAG+"-verify"),(117,STAMP.replace("+00:00",".000001+00:00"),TAG+"-verify")):
+                good=deepcopy(status); good["verification"]["identity"]=ident
+                raw=p.canon(meta); statraw=p.canon(good)
+                with patch.object(p,"private_read",side_effect=[raw,statraw]):
+                    self.assertTrue(p.validate_prior(fd,TAG,digest,r["value"],hashlib.sha256(statraw).hexdigest(),PROV))
             for mutate in (
                 lambda m,s:m.update(project="wrong"),lambda m,s:m.update(server_version=170000),
                 lambda m,s:m["session"].update(collector_closed=False),
                 lambda m,s:s["collection"].update(worker_reaped=False),
                 lambda m,s:s["collection"]["report"].update(rollback_ack_idle=False),
                 lambda m,s:s["verification"].update(identity=(117,STAMP,TAG+"-verify")),
+                lambda m,s:s["verification"].update(identity=(117,STAMP.replace("+00:00",".000000+00:00"),TAG+"-verify")),
+                lambda m,s:s["verification"].update(identity=(117,STAMP.replace("+00:00","Z"),TAG+"-verify")),
                 lambda m,s:s["verification"]["report"].update(inventory_sha256=FP),
                 lambda m,s:m.update(analysis={}),lambda m,s:s.pop("collection"),
             ):
@@ -688,6 +757,243 @@ class Step99Tests(unittest.TestCase):
         finally: p.STOP_REQUESTED=False
 
 # Harmless spawned IPC fixtures only. Never call connector or session_work.
+class Step101Tests(unittest.TestCase):
+    code=Tests.code
+
+    def assert_definition_denied(self,d,code):
+        c=Fake(data=recount(d)); p.start_readonly(c)
+        self.code(code,p.collect_catalogs,c,stage="definition",approved_digest=p.inventory_digest(d),approved=True)
+        self.assertNotIn(p.DEFINITION_QUERIES["rpc_definition"].sql,[q for q,_ in c.calls])
+
+    def test_101_generic_rpc_overlap_must_agree(self):
+        for k,v in (("strict",True),("set_return",True),("parallel","s"),("variadic",25),("nargs",6),
+                    ("defaults",0),("namespace",999999),("language_oid",99),("has_sql_body",True),
+                    ("has_binary",True),("config","{}"),("all_args","{25}"),("modes","{o}"),
+                    ("arg_names","{different}"),("cost","9"),("rows","1"),("transforms","{25}"),("leakproof",True)):
+            with self.subTest(k=k):
+                d=fixture(); d["routine_catalog"][0][k]=v
+                self.assert_definition_denied(d,"rpc_mismatch")
+
+    def test_101_rpc_anchor_independent_and_exact_config(self):
+        for key,field,value in (("namespace_oid","namespace",99999),("language_oid","language_oid",99)):
+            d=fixture(); d["rpc"][0][key]=value
+            d["routines"][0][field]=d["routine_catalog"][0][field]=value
+            self.assert_definition_denied(d,"rpc_mismatch")
+        d=fixture()
+        for k in ("rpc","routines","routine_catalog"): d[k][0]["config"]="{}"
+        self.assert_definition_denied(d,"rpc_mismatch")
+        d=fixture(); d["languages"][-1]["name"]="unknown"
+        self.assert_definition_denied(d,"rpc_mismatch")
+        d=fixture(); d["languages"][-1]["handler"]=13
+        self.assert_definition_denied(d,"rpc_mismatch")
+
+    def test_101_cstring_anchor_and_io(self):
+        for k,v in (("defined",False),("length","4"),("kind","b"),("input",46)):
+            d=fixture(); next(t for t in d["types"] if t["oid"]==2275)[k]=v
+            self.assert_definition_denied(d,"deparse_unproven")
+        d=fixture(); next(r for r in d["routine_catalog"] if r["oid"]==2292)["internal_source"]="other"
+        self.assert_definition_denied(d,"deparse_unproven")
+
+    def test_101_fixed_catalog_oid_anchor(self):
+        d=fixture(); next(r for r in d["catalog_ids"] if r["name"]=="pg_class")["oid"]=123456
+        self.code("dependency_unresolved",p.review_contract,d)
+
+    def test_101_fk_both_trigger_endpoints_and_external_relation(self):
+        d=add_fk(fixture()); p.review_contract(d)
+        d["triggers"][0].update(relation=p.TABLES[0],constraint_relation=101)
+        p.review_contract(recount(d))
+        d=add_fk(fixture(),external=True)
+        dep=p.review_contract(d)["dependencies"]
+        self.assertIn(9999,dep["additional_relation_review_required"])
+        self.assertIn(301,dep["additional_relation_review_required"])
+
+    def test_101_wrong_fk_trigger_relation_or_index_denied(self):
+        for key,value in (("relation",p.TABLES[2]),("constraint_relation",103),("index_oid",0),
+                          ("internal",False),("function",13)):
+            d=add_fk(fixture()); d["triggers"][0][key]=value
+            self.assert_definition_denied(d,"dependency_unresolved")
+
+    def test_101_wrong_fk_endpoint_key_or_support_index_denied(self):
+        for key,value in (("columns","{999}"),("referenced_columns","{2}"),("index_oid",0),
+                          ("referenced",103)):
+            d=add_fk(fixture()); d["constraints"][0][key]=value
+            self.assert_definition_denied(d,"dependency_unresolved")
+        d=add_fk(fixture()); d["index_catalog"][0]["relation"]=101
+        self.assert_definition_denied(d,"dependency_unresolved")
+
+    def test_101_fk_dependency_edge_mismatch(self):
+        for refsub,kind in ((0,"n"),(1,"n"),(1,"a")):
+            d=add_fk(fixture())
+            # remove precisely the referenced-index, referenced-column, or
+            # referencing-column edge; counts are not a substitute for edges.
+            row=next(r for r in d["dependencies"] if r["object"]==910 and r["refsub"]==refsub and r["kind"]==kind)
+            d["dependencies"].remove(row)
+            self.assert_definition_denied(d,"dependency_unresolved")
+
+    def test_101_index_constraint_ownership_and_auto_edge(self):
+        d=fixture(); c=p.CATALOG_OIDS
+        edge=next(x for x in d["dependencies"] if x["object"]==300)
+        d["dependencies"].remove(edge)
+        d["constraints"].append(record("constraints",oid=912,relation=100,kind="p",columns="{1}",index_oid=300))
+        d["dependencies"].append(record("dependencies",**{"class":c["pg_class"],"object":300,
+            "refclass":c["pg_constraint"],"refobject":912,"kind":"i"}))
+        p.review_contract(recount(d))
+        d["dependencies"][-1]["refobject"]=999
+        self.assert_definition_denied(d,"dependency_unresolved")
+        d=fixture(); d["dependencies"]=[r for r in d["dependencies"] if r["object"]!=300]
+        self.assert_definition_denied(d,"dependency_unresolved")
+
+    def test_101_identity_sequence_dependency_exact(self):
+        for key,value in (("refobject",100),("refsub",2),("sub",1),("kind","a")):
+            d=fixture(); next(x for x in d["dependencies"] if x["object"]==200)[key]=value
+            self.assert_definition_denied(d,"dependency_unresolved")
+        d=fixture(); d["sequence_catalog"][0]["type"]=999999
+        self.assert_definition_denied(d,"dependency_unresolved")
+        d=fixture(); next(r for r in d["relation_catalog"] if r["oid"]==200)["owner"]=7
+        self.assert_definition_denied(d,"dependency_unresolved")
+
+    def test_101_dependency_columns_independent_copy(self):
+        d=fixture(); d["dependency_columns"][0]["type"]=25
+        self.assert_definition_denied(d,"dependency_unresolved")
+        d=add_fk(fixture(),external=True); d["dependency_columns"].pop()
+        self.assert_definition_denied(d,"dependency_unresolved")
+
+    def test_101_scoped_shared_acl_exact_unpinned_role(self):
+        d=fixture(); t=d["relations"][0]["name"]; oid=d["relations"][0]["oid"]
+        d["relations"][0]["acl"]="{unprivileged_fixture=r/postgres}"
+        d["target_acl"].append(record("target_acl",relation=t,scope="table",column=0,grantor=1,
+                                     grantee=16020,privilege="SELECT"))
+        d["target_acl_counts"][0]["count"]=1
+        for r in d["table_rights"]+d["column_rights"]:
+            if (r["relation"],r["role"])==(t,16020): r["select"]=True
+        d["shared_dependencies"]=[record("shared_dependencies",database=500,
+            **{"class":p.CATALOG_OIDS["pg_class"],"object":oid,"refclass":p.CATALOG_OIDS["pg_authid"],
+               "refobject":16020,"kind":"a"})]
+        p.review_contract(recount(d))
+        self.assert_definition_denied({**d,"shared_dependencies":[]},"dependency_unresolved")
+        d["shared_dependencies"][0]["sub"]=999
+        self.assert_definition_denied(d,"dependency_unresolved")
+
+    def test_101_scoped_shared_owner_and_policy_edges(self):
+        d=fixture(); c=p.CATALOG_OIDS
+        d["policies"].append(record("policies",oid=923,relation=p.TABLES[0],roles="{16020}",permissive=True))
+        d["shared_dependencies"].append(record("shared_dependencies",database=500,
+            **{"class":c["pg_policy"],"object":923,"refclass":c["pg_authid"],"refobject":16020,"kind":"r"}))
+        p.review_contract(recount(d))
+        d["shared_dependencies"].clear()
+        self.assert_definition_denied(d,"dependency_unresolved")
+        # Isolated ownership checker: nonpinned ownership requires a matching
+        # shared edge even if no ordinary ACL is involved.
+        d=fixture(); seq=next(r for r in d["relation_catalog"] if r["oid"]==200)
+        seq["owner"]=16020
+        rel={r["oid"]:r for r in d["relation_catalog"]}
+        args=(d,c,rel,{r["oid"]:r for r in d["routine_catalog"]},{r["name"]:r["oid"] for r in d["relations"]},{(c["pg_class"],200)})
+        self.code("dependency_unresolved",p.validate_shared_relationships,*args)
+        d["shared_dependencies"]=[record("shared_dependencies",database=500,
+            **{"class":c["pg_class"],"object":200,"refclass":c["pg_authid"],"refobject":16020,"kind":"o"})]
+        p.validate_shared_relationships(*args)
+
+    def test_101_identity_semantic_normalization_and_reuse(self):
+        for stamp in (STAMP.replace("+00:00","Z"),STAMP.replace("+00:00",".000000+00:00"),
+                      STAMP.replace("+00:00",".0+00:00")):
+            self.assertEqual(p.validate_identity((117,stamp,TAG),TAG),(117,STAMP,TAG))
+            self.assertFalse(p.distinct_backends((117,STAMP,TAG),(117,stamp,TAG+"-verify"),TAG))
+        self.assertTrue(p.distinct_backends((117,STAMP,TAG),(117,STAMP.replace("+00:00",".000001+00:00"),TAG+"-verify"),TAG))
+        self.assertTrue(p.distinct_backends((117,STAMP,TAG),(118,STAMP,TAG+"-verify"),TAG))
+        for bad in ("2026-12-26 17:00:00+00:00",STAMP.replace("+00:00",".0000001+00:00"),STAMP.replace("+00:00","+01:00")):
+            self.code("identity_invalid",p.validate_identity,(117,bad,TAG),TAG)
+
+    def test_101_worker_refuses_same_identity_before_absence_query(self):
+        c=Fake(tag=TAG+"-verify",pid=117); notify=Mock()
+        r=p.session_work("verify",TAG,PW,"/ca",FP,-1,(117,STAMP.replace("+00:00","Z"),TAG),
+            notify,"structural",PROV,connector=lambda *a:c)
+        self.assertEqual(r["failure"],"identity_invalid"); self.assertTrue(r["closed"])
+        self.assertFalse(r["absence_observed"]); notify.assert_not_called()
+        self.assertNotIn(p.BEGIN,[q for q,_ in c.calls]); self.assertNotIn(p.ABSENT,[q for q,_ in c.calls])
+
+    def test_101_parent_same_semantic_identity_never_success(self):
+        def supervisor(phase,tag,pw,ca,sha,fd,*args):
+            result=make_phase(phase,tag,fd)
+            if phase=="verify": result["identity"]=(117,STAMP.replace("+00:00",".000000+00:00"),tag+"-verify")
+            return result
+        with private_folder() as (fd,path,_):
+            self.assertFalse(p.execute_collection(PW,"/ca",FP,fd,TAG,"structural",PROV,supervisor=supervisor,evidence=fake_evidence))
+            status=json.loads((path/"status.json").read_text())
+            self.assertEqual(status["status"],"HOLD"); self.assertFalse(status["exact_backend_absence_verified"])
+
+    def test_101_supervisor_rejects_reused_identity_before_continue(self):
+        proc=Mock(pid=999,exitcode=0); proc.is_alive.return_value=False
+        ctx=Mock(); ctx.Process.return_value=proc
+        with patch.object(p.multiprocessing,"get_context",return_value=ctx),patch.object(p,"send_folder"),              patch.object(p,"send") as send,patch.object(p,"receive",return_value={
+                 "kind":"identity","value":[117,STAMP.replace("+00:00","Z"),TAG+"-verify"]}):
+            r=p.supervise("verify",TAG,PW,"/ca",FP,-1,(117,STAMP,TAG),"structural",PROV)
+        self.assertEqual(r["supervisor_failure"],"identity_invalid"); self.assertFalse(r["continued"])
+        self.assertEqual([c.args[1] for c in send.call_args_list],[{"kind":"start"}])
+
+    def test_101_evidence_reap_exception_preserves_primary_and_cleanup(self):
+        proc=Mock(pid=999,exitcode=0); proc.is_alive.return_value=False
+        ctx=Mock(); ctx.Process.return_value=proc
+        with patch.object(p.multiprocessing,"get_context",return_value=ctx),patch.object(p,"send_folder"),              patch.object(p,"receive",return_value={"kind":"failure","code":"inventory_drift"}),              patch.object(p,"stop_worker",side_effect=OSError(PW)):
+            with self.assertRaises(p.PhaseFailure) as cm: p.bounded_evidence(-1,"prior")
+        self.assertEqual(cm.exception.code,"inventory_drift"); self.assertEqual(cm.exception.cleanup,("cleanup_uncertain",))
+        self.assertNotIn(PW,str(cm.exception)); proc.close.assert_called_once()
+
+    def test_101_socket_or_process_close_does_not_override_primary(self):
+        for failed in ("socket","process"):
+            proc=Mock(pid=999,exitcode=0); proc.is_alive.return_value=False
+            ctx=Mock(); ctx.Process.return_value=proc
+            parent=Mock(); child=Mock()
+            if failed=="socket": parent.close.side_effect=OSError(PW)
+            else: proc.close.side_effect=OSError(PW)
+            with patch.object(p.multiprocessing,"get_context",return_value=ctx),                  patch.object(p.socket,"socketpair",return_value=(parent,child)),patch.object(p,"send_folder"),                  patch.object(p,"receive",return_value={"kind":"failure","code":"inventory_drift"}):
+                with self.assertRaises(p.PhaseFailure) as cm: p.bounded_evidence(-1,"prior")
+            self.assertEqual((cm.exception.code,cm.exception.cleanup),("inventory_drift",("cleanup_uncertain",)))
+            proc.close.assert_called_once(); child.close.assert_called()
+
+    def test_101_stop_worker_continues_bounded_escalation(self):
+        proc=Mock(pid=999,exitcode=-9); proc.is_alive.side_effect=[True,True,True,False]
+        proc.terminate.side_effect=PermissionError(PW)
+        proc.join.side_effect=[OSError(PW),None,None]
+        with patch.object(p.os,"kill",side_effect=OSError(PW)):
+            self.code("cleanup_uncertain",p.stop_worker,proc)
+        proc.kill.assert_called_once()
+        self.assertEqual([c.args for c in proc.join.call_args_list],[(p.STOP_GRACE,)]*3)
+
+    def test_101_bounded_open_closes_received_fd_if_finalization_fails(self):
+        proc=Mock(pid=999,exitcode=0); proc.is_alive.return_value=False
+        proc.close.side_effect=OSError(PW); ctx=Mock(); ctx.Process.return_value=proc
+        with patch.object(p.multiprocessing,"get_context",return_value=ctx),              patch.object(p,"receive_folder",return_value=1234),patch.object(p.os,"close") as close:
+            with self.assertRaises(p.PhaseFailure) as cm: p.bounded_open("/synthetic")
+        self.assertEqual(cm.exception.code,"cleanup_uncertain"); close.assert_called_once_with(1234)
+
+    def test_101_supervisor_exceptional_cleanup_keeps_outcome(self):
+        proc=Mock(pid=999,exitcode=0); proc.is_alive.return_value=False
+        proc.close.side_effect=OSError(PW)
+        ctx=Mock(); ctx.Process.return_value=proc
+        with patch.object(p.multiprocessing,"get_context",return_value=ctx),patch.object(p,"send_folder"), \
+             patch.object(p,"send"),patch.object(p,"receive",side_effect=p.Blocked("operator_interrupted")):
+            r=p.supervise("collect",TAG,PW,"/ca",FP,-1,None,"structural",PROV)
+        self.assertEqual(r["supervisor_failure"],"operator_interrupted")
+        self.assertEqual(r["supervisor_cleanup_failures"],["cleanup_uncertain"])
+        self.assertFalse(p.eligible_verifier(r))
+
+    def test_101_preconnection_timer_finalization_preserves_primary(self):
+        handlers={sig:signal.getsignal(sig) for sig in (signal.SIGALRM,signal.SIGINT,signal.SIGTERM)}
+        with patch.object(p.signal,"setitimer",side_effect=[None,OSError(PW)]):
+            with self.assertRaises(p.PhaseFailure) as cm:
+                with p.preconnection_deadline(1): raise p.Blocked("deadline_exceeded")
+        self.assertEqual((cm.exception.code,cm.exception.cleanup),("deadline_exceeded",("cleanup_uncertain",)))
+        self.assertEqual(handlers,{sig:signal.getsignal(sig) for sig in handlers})
+
+    def test_101_preconnection_wrappers_preserve_typed_errors(self):
+        for code in ("operator_interrupted","deadline_exceeded"):
+            with patch.object(p.Path,"resolve",side_effect=p.Blocked(code)):
+                self.code(code,p.check_ca,"/synthetic",FP)
+            with patch.object(p.os,"geteuid",side_effect=p.Blocked(code)):
+                self.code(code,p.check_runtime)
+
+
+
 def stub_worker(ch,phase,tag,password,ca,sha,*args):
     fd=p.receive_folder(ch,time.monotonic()+3)
     try:

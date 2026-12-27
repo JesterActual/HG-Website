@@ -83,7 +83,7 @@ SELECT p.oid::bigint, o.rolname::text, l.lanname::text,
  p.proallargtypes::text,p.proargmodes::text,p.proargdefaults::text,p.prosqlbody::text,
  p.proargnames::text,p.procost::text,p.prorows::text,p.prosupport::oid::bigint,p.protrftypes::text,p.proleakproof,
  p.proconfig::text,p.proconfig = ARRAY['search_path=""']::text[],
- p.proowner::bigint,p.pronamespace::bigint,
+ p.proowner::bigint,p.pronamespace::bigint,p.prolang::bigint,p.provariadic::bigint,
  coalesce(p.proacl,pg_catalog.acldefault('f',p.proowner))::text,p.proacl IS NULL,
  (SELECT count(*) FROM pg_catalog.aclexplode(coalesce(p.proacl,pg_catalog.acldefault('f',p.proowner)))),
  coalesce(n.nspacl,pg_catalog.acldefault('n',n.nspowner))::text,n.nspowner::bigint,
@@ -97,7 +97,7 @@ FROM pg_catalog.pg_proc p JOIN pg_catalog.pg_roles o ON o.oid=p.proowner
  JOIN pg_catalog.pg_language l ON l.oid=p.prolang
  JOIN pg_catalog.pg_namespace n ON n.oid=p.pronamespace
 WHERE p.oid=pg_catalog.to_regprocedure('{RPC_SIGNATURE}') AND p.prokind='f'
-""", "oid:i owner:s language:s return_oid:i kind:s volatility:s definer:b set_return:b strict:b parallel:s nargs:i defaults:i args:s all_args:?s modes:?s raw_defaults:?s sql_body:?s arg_names:?s cost:s rows:s support:i transforms:?s leakproof:b config:?s empty_search_path:?b owner_oid:i namespace_oid:i raw_acl:s default_acl:b acl_count:i schema_acl:s schema_owner:i schema_acl_count:i anon_execute:b authenticated_execute:b public_execute:b", 1, 1),
+""", "oid:i owner:s language:s return_oid:i kind:s volatility:s definer:b set_return:b strict:b parallel:s nargs:i defaults:i args:s all_args:?s modes:?s raw_defaults:?s sql_body:?s arg_names:?s cost:s rows:s support:i transforms:?s leakproof:b config:?s empty_search_path:?b owner_oid:i namespace_oid:i language_oid:i variadic:i raw_acl:s default_acl:b acl_count:i schema_acl:s schema_owner:i schema_acl_count:i anon_execute:b authenticated_execute:b public_execute:b", 1, 1),
     "schema_acl": spec(f"""
 SELECT a.grantor::bigint,a.grantee::bigint,a.privilege_type,a.is_grantable
 FROM pg_catalog.pg_proc p JOIN pg_catalog.pg_namespace n ON n.oid=p.pronamespace
@@ -156,11 +156,14 @@ SELECT (SELECT count(*) FROM pg_catalog.pg_roles),
  (SELECT count(*) FROM pg_catalog.pg_extension),
  (SELECT count(*) FROM pg_catalog.pg_foreign_server),
  (SELECT count(*) FROM pg_catalog.pg_sequence),
+ (SELECT count(*) FROM pg_catalog.pg_namespace),
+ (SELECT count(*) FROM pg_catalog.pg_language),
+ (SELECT count(*) FROM pg_catalog.pg_index),
  (SELECT count(*) FROM pg_catalog.pg_publication),
  (SELECT count(*) FROM pg_catalog.pg_publication_rel),
  (SELECT count(*) FROM pg_catalog.pg_publication_namespace),
  (SELECT count(*) FROM pg_catalog.pg_shdepend WHERE dbid=0 OR dbid=(SELECT oid FROM pg_catalog.pg_database WHERE datname=current_database()))
-""", "roles:i memberships:i dependencies:i types:i routine_catalog:i relation_catalog:i casts:i foreign_tables:i inheritance:i constraints:i indexes:i triggers:i rules:i policies:i event_triggers:i extensions:i foreign_servers:i sequence_catalog:i publications:i publication_relations:i publication_schemas:i shared_dependencies:i", 1, 1),
+""", "roles:i memberships:i dependencies:i types:i routine_catalog:i relation_catalog:i casts:i foreign_tables:i inheritance:i constraints:i indexes:i triggers:i rules:i policies:i event_triggers:i extensions:i foreign_servers:i sequence_catalog:i namespaces:i languages:i index_catalog:i publications:i publication_relations:i publication_schemas:i shared_dependencies:i", 1, 1),
     "memberships": spec("""
 SELECT m.roleid::bigint,m.member::bigint,m.grantor::bigint,
  m.admin_option,m.inherit_option,m.set_option
@@ -169,10 +172,10 @@ FROM pg_catalog.pg_auth_members m ORDER BY 1,2,3
     "relations": spec(TARGETS + """
 SELECT t.name,c.oid::bigint,c.relkind::text,c.relpersistence::text,
  c.relowner::bigint,c.relrowsecurity,c.relforcerowsecurity,c.relispartition,
- c.relacl::text,n.nspacl::text,n.nspowner::bigint
+ c.relacl::text,n.nspacl::text,n.nspowner::bigint,n.oid::bigint
 FROM targets t JOIN pg_catalog.pg_class c ON c.oid=t.oid
  JOIN pg_catalog.pg_namespace n ON n.oid=t.namespace_oid ORDER BY t.name
-""", "name:s oid:i kind:s persistence:s owner:i rls:b force_rls:b partition:b acl:?s schema_acl:?s schema_owner:i", 10, 10),
+""", "name:s oid:i kind:s persistence:s owner:i rls:b force_rls:b partition:b acl:?s schema_acl:?s schema_owner:i namespace_oid:i", 10, 10),
     "columns": spec(TARGETS + """
 SELECT t.name,a.attnum::int,a.attname::text,a.atttypid::bigint,
  a.atttypmod::text,a.attnotnull,
@@ -204,15 +207,23 @@ SELECT p.oid::bigint,n.nspname::text,p.proname::text,p.proowner::bigint,
  CASE WHEN l.lanname='internal' THEN p.prosrc END,
  p.pronamespace::bigint,p.prolang::bigint,p.proisstrict,p.proretset,p.proparallel::text,
  p.provariadic::bigint,p.pronargdefaults::int,p.proallargtypes::text,p.proargmodes::text,
- p.proconfig::text,p.probin IS NOT NULL,p.prosqlbody IS NOT NULL,p.protrftypes::text,p.proleakproof
+ p.proconfig::text,p.probin IS NOT NULL,p.prosqlbody IS NOT NULL,p.protrftypes::text,p.proleakproof,
+ p.pronargs::int,p.proargnames::text,p.procost::text,p.prorows::text
 FROM pg_catalog.pg_proc p JOIN pg_catalog.pg_namespace n ON n.oid=p.pronamespace
  JOIN pg_catalog.pg_language l ON l.oid=p.prolang ORDER BY 1
-""", "oid:i schema:s name:s owner:i language:s kind:s return_oid:i args:s support:i definer:b volatility:s internal_source:?s namespace:i language_oid:i strict:b set_return:b parallel:s variadic:i defaults:i all_args:?s modes:?s config:?s has_binary:b has_sql_body:b transforms:?s leakproof:b", 1, 16384),
+""", "oid:i schema:s name:s owner:i language:s kind:s return_oid:i args:s support:i definer:b volatility:s internal_source:?s namespace:i language_oid:i strict:b set_return:b parallel:s variadic:i defaults:i all_args:?s modes:?s config:?s has_binary:b has_sql_body:b transforms:?s leakproof:b nargs:i arg_names:?s cost:s rows:s", 1, 16384),
     "relation_catalog": spec("""
 SELECT c.oid::bigint,n.nspname::text,c.relname::text,c.relkind::text,c.relispartition,
- c.relowner::bigint,c.relpersistence::text
+ c.relowner::bigint,c.relpersistence::text,c.relnamespace::bigint
 FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace ORDER BY 1
-""", "oid:i schema:s name:s kind:s partition:b owner:i persistence:s", 10, 16384),
+""", "oid:i schema:s name:s kind:s partition:b owner:i persistence:s namespace:i", 10, 16384),
+    "namespaces": spec("""
+SELECT n.oid::bigint,n.nspname::text,n.nspowner::bigint FROM pg_catalog.pg_namespace n ORDER BY 1
+""", "oid:i name:s owner:i", 1, 8192),
+    "languages": spec("""
+SELECT l.oid::bigint,l.lanname::text,l.lanispl,l.lanpltrusted,l.lanplcallfoid::bigint
+FROM pg_catalog.pg_language l ORDER BY 1
+""", "oid:i name:s procedural:b trusted:b handler:i", 1, 256),
     "enums": spec("""
 SELECT y.typname::text,e.enumsortorder::text,e.enumlabel::text
 FROM pg_catalog.pg_type y JOIN pg_catalog.pg_namespace n ON n.oid=y.typnamespace
@@ -223,22 +234,36 @@ ORDER BY 1,e.enumsortorder
     "constraints": spec(TARGETS + """
 SELECT c.oid::bigint,c.conrelid::bigint,c.confrelid::bigint,
  c.conname::text,c.contype::text,c.convalidated,c.condeferrable,c.condeferred,
- c.conbin::text,c.conkey::text,c.confkey::text,c.confupdtype::text,c.confdeltype::text
+ c.conbin::text,c.conkey::text,c.confkey::text,c.confupdtype::text,c.confdeltype::text,c.conindid::bigint
 FROM pg_catalog.pg_constraint c
 WHERE c.conrelid IN (SELECT oid FROM targets) OR c.confrelid IN (SELECT oid FROM targets)
 ORDER BY 1
-""", "oid:i relation:i referenced:i name:s kind:s validated:b deferrable:b deferred:b raw_expression:?s columns:?s referenced_columns:?s update_action:s delete_action:s"),
+""", "oid:i relation:i referenced:i name:s kind:s validated:b deferrable:b deferred:b raw_expression:?s columns:?s referenced_columns:?s update_action:s delete_action:s index_oid:i"),
     "indexes": spec(TARGETS + """
 SELECT i.indexrelid::bigint,t.name,i.indisvalid,i.indisready,i.indisunique,
- i.indexprs::text,i.indpred::text,i.indkey::text,i.indclass::text,i.indcollation::text
+ i.indexprs::text,i.indpred::text,i.indkey::text,i.indclass::text,i.indcollation::text,i.indrelid::bigint
 FROM targets t JOIN pg_catalog.pg_index i ON i.indrelid=t.oid ORDER BY 1
-""", "oid:i relation:s valid:b ready:b unique:b raw_expression:?s raw_predicate:?s columns:s opclasses:s collations:s"),
+""", "oid:i relation:s valid:b ready:b unique:b raw_expression:?s raw_predicate:?s columns:s opclasses:s collations:s relation_oid:i"),
+    "index_catalog": spec("""
+SELECT i.indexrelid::bigint,i.indrelid::bigint,i.indisvalid,i.indisready,i.indisunique,
+ i.indkey::text,i.indnkeyatts::int,i.indnatts::int,i.indislive
+FROM pg_catalog.pg_index i ORDER BY 1
+""", "oid:i relation:i valid:b ready:b unique:b columns:s keys:i attributes:i live:b", 1, 16384),
+    "dependency_columns": spec(TARGETS + """, endpoints AS (
+ SELECT oid FROM targets
+ UNION SELECT conrelid FROM pg_catalog.pg_constraint WHERE confrelid IN (SELECT oid FROM targets)
+ UNION SELECT confrelid FROM pg_catalog.pg_constraint WHERE conrelid IN (SELECT oid FROM targets) AND confrelid<>0
+)
+SELECT a.attrelid::bigint,a.attnum::int,a.atttypid::bigint,a.attidentity::text
+FROM pg_catalog.pg_attribute a JOIN endpoints e ON e.oid=a.attrelid
+WHERE a.attnum>0 AND NOT a.attisdropped ORDER BY 1,2
+""", "relation:i column:i type:i identity:s", 10, 8192, 2),
     "triggers": spec(TARGETS + """
 SELECT g.oid::bigint,t.name,g.tgname::text,g.tgfoid::bigint,g.tgenabled::text,
  g.tgisinternal,g.tgdeferrable,g.tginitdeferred,g.tgqual::text,
- g.tgtype::int,g.tgattr::text,pg_catalog.encode(g.tgargs,'hex'),g.tgconstrrelid::bigint,g.tgconstraint::bigint
+ g.tgtype::int,g.tgattr::text,pg_catalog.encode(g.tgargs,'hex'),g.tgconstrrelid::bigint,g.tgconstraint::bigint,g.tgconstrindid::bigint
 FROM pg_catalog.pg_trigger g JOIN targets t ON t.oid=g.tgrelid ORDER BY 1
-""", "oid:i relation:s name:s function:i enabled:s internal:b deferrable:b deferred:b raw_condition:?s type:i columns:s args:s constraint_relation:i constraint_oid:i"),
+""", "oid:i relation:s name:s function:i enabled:s internal:b deferrable:b deferred:b raw_condition:?s type:i columns:s args:s constraint_relation:i constraint_oid:i index_oid:i"),
     "rules": spec(TARGETS + """
 SELECT w.oid::bigint,t.name,w.rulename::text,w.ev_enabled::text,
  w.ev_qual::text,w.ev_action::text,w.ev_type::text,w.is_instead
@@ -254,11 +279,13 @@ SELECT p.oid::bigint,n.nspname::text,p.proname::text,p.prokind::text,
  p.proowner::bigint,l.lanname::text,p.provolatile::text,p.prosecdef,p.proconfig::text,
  p.prosrc,p.probin,p.prosqlbody::text,p.proargdefaults::text,p.proargtypes::text,
  p.proallargtypes::text,p.prorettype::bigint,p.proargmodes::text,
- p.proargnames::text,p.procost::text,p.prorows::text,p.prosupport::oid::bigint,p.protrftypes::text,p.proleakproof
+ p.proargnames::text,p.procost::text,p.prorows::text,p.prosupport::oid::bigint,p.protrftypes::text,p.proleakproof,
+ p.pronamespace::bigint,p.prolang::bigint,p.proisstrict,p.proretset,p.proparallel::text,
+ p.provariadic::bigint,p.pronargs::int,p.pronargdefaults::int
 FROM routines r JOIN pg_catalog.pg_proc p ON p.oid=r.oid
  JOIN pg_catalog.pg_namespace n ON n.oid=p.pronamespace
  JOIN pg_catalog.pg_language l ON l.oid=p.prolang ORDER BY 1
-""", "oid:i schema:s name:s kind:s owner:i language:s volatility:s definer:b config:?s raw_source:s raw_binary:?s raw_sql_body:?s raw_defaults:?s args:s all_args:?s return_oid:i modes:?s arg_names:?s cost:s rows:s support:i transforms:?s leakproof:b", 1),
+""", "oid:i schema:s name:s kind:s owner:i language:s volatility:s definer:b config:?s raw_source:s raw_binary:?s raw_sql_body:?s raw_defaults:?s args:s all_args:?s return_oid:i modes:?s arg_names:?s cost:s rows:s support:i transforms:?s leakproof:b namespace:i language_oid:i strict:b set_return:b parallel:s variadic:i nargs:i defaults:i", 1),
     "event_triggers": spec("""
 SELECT e.oid::bigint,e.evtname::text,e.evtevent::text,e.evtenabled::text,
  e.evtfoid::bigint,e.evttags::text FROM pg_catalog.pg_event_trigger e ORDER BY 1
@@ -383,7 +410,8 @@ FROM pg_catalog.pg_class s JOIN pg_catalog.pg_namespace n ON n.oid=s.relnamespac
  JOIN pg_catalog.pg_sequence q ON q.seqrelid=s.oid
  JOIN pg_catalog.pg_depend d ON d.classid='pg_catalog.pg_class'::regclass
  AND d.objid=s.oid AND d.refclassid='pg_catalog.pg_class'::regclass
- JOIN targets t ON t.oid=d.refobjid WHERE s.relkind='S' ORDER BY 1,4,5,6
+ JOIN targets t ON t.oid=d.refobjid WHERE s.relkind='S' AND d.objsubid=0
+ AND d.refobjsubid>0 AND d.deptype IN ('a','i') ORDER BY 1,4,5,6
 """, "oid:i schema:s name:s relation:s column:i dependency:s cache:i", 0, 2048, 6),
     "sequence_catalog": spec("""
 SELECT s.seqrelid::bigint,s.seqtypid::bigint,s.seqcache,s.seqcycle
@@ -394,9 +422,9 @@ SELECT c.relname::text,c.oid::bigint FROM pg_catalog.pg_class c
  JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace
 WHERE n.nspname='pg_catalog' AND c.relname IN
  ('pg_class','pg_proc','pg_type','pg_attrdef','pg_constraint','pg_trigger','pg_rewrite','pg_policy',
- 'pg_event_trigger','pg_extension','pg_cast','pg_operator','pg_opclass','pg_collation','pg_language','pg_authid','pg_tablespace')
+ 'pg_event_trigger','pg_extension','pg_cast','pg_operator','pg_opclass','pg_collation','pg_language','pg_authid','pg_tablespace','pg_namespace')
 ORDER BY 1
-""", "name:s oid:i", 17, 17),
+""", "name:s oid:i", 18, 18),
     "activity": spec("""
 SELECT coalesce(a.backend_type,'unknown'),coalesce(a.state,'unknown'),count(*)
 FROM pg_catalog.pg_stat_activity a WHERE a.datname=current_database()
@@ -517,6 +545,7 @@ def check_runtime():
                 and importlib.metadata.version("typing-extensions") == "4.15.0",
                 "runtime_mismatch")
         return psycopg
+    except Blocked: raise
     except Exception:
         raise Blocked("runtime_mismatch") from None
 
@@ -537,6 +566,7 @@ def check_ca(path, expected):
                 and 0 < st.st_size <= 1024*1024, "ca_invalid")
         require(hashlib.sha256(p.read_bytes()).hexdigest() == expected, "ca_invalid")
         return str(p)
+    except Blocked: raise
     except Exception:
         raise Blocked("ca_invalid") from None
 
@@ -596,11 +626,17 @@ def validate_identity(value,tag):
             and isinstance(value[1],str) and len(value[1])<=40 and value[2]==tag,
             "identity_invalid")
     try:
+        require(bool(re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,6})?(?:Z|\+00:00)",value[1])),
+                "identity_invalid")
         stamp = datetime.fromisoformat(value[1])
         require(stamp.utcoffset()==timedelta(0), "identity_invalid")
+    except Blocked: raise
     except Exception:
         raise Blocked("identity_invalid") from None
-    return tuple(value)
+    return (value[0],stamp.astimezone(timezone.utc).isoformat(),tag)
+
+def distinct_backends(original,verifier,tag):
+    return validate_identity(original,tag)[:2]!=validate_identity(verifier,tag+"-verify")[:2]
 
 def read_identity(conn,tag):
     row = one(conn,IDENTITY,0)
@@ -690,9 +726,18 @@ REQUIRED_COLUMNS = {
 
 EXPECTED_ROLES = frozenset(("postgres","anon","authenticated","authenticator","service_role"))
 PROHIBITED = ("anon","authenticated")
-CATALOG_CLASSES = frozenset(("pg_class","pg_proc","pg_type","pg_attrdef","pg_constraint",
-    "pg_trigger","pg_rewrite","pg_policy","pg_event_trigger","pg_extension","pg_cast",
-    "pg_operator","pg_opclass","pg_collation","pg_language","pg_authid","pg_tablespace"))
+# PostgreSQL 16 fixed relation OIDs (catalog headers); do not accept a self-consistent
+# but relabeled dependency graph. Public namespace may be recreated and is
+# resolved by independently collected name/OID, never assumed pinned.
+CATALOG_OIDS = MappingProxyType({
+    "pg_class":1259,"pg_proc":1255,"pg_type":1247,"pg_attrdef":2604,
+    "pg_constraint":2606,"pg_trigger":2620,"pg_rewrite":2618,"pg_policy":3256,
+    "pg_event_trigger":3466,"pg_extension":3079,"pg_cast":2605,"pg_operator":2617,
+    "pg_opclass":2616,"pg_collation":3456,"pg_language":2612,"pg_authid":1260,
+    "pg_tablespace":1213,"pg_namespace":2615})
+CATALOG_CLASSES = frozenset(CATALOG_OIDS)
+FIRST_UNPINNED_OID=12000
+
 # These exact builtin OIDs/types are the only accepted RPC declaration types.
 ARG_OIDS = (2950,25,25,25,25,20,25)
 BUILTIN_TYPES = {2950:("uuid","uuid_in","uuid_out"),25:("text","textin","textout"),
@@ -988,9 +1033,191 @@ def reconcile_target_rights(data,privileges):
             "set_role_paths":"join role reachability with all-principal effective rights; RLS and application authorization require separate review",
             "additional_routine_privileges":"UNRESOLVED: overloads, wrappers and other routines require separately approved literal scope"}
 
+def column_numbers(text,*,vector=False):
+    # Simple attnum/OID array and int2vector only. No expressions/deparsing.
+    if vector:
+        require(isinstance(text,str) and bool(re.fullmatch(r"(?:[0-9]+(?: [0-9]+)*)?",text)),
+                "dependency_unresolved")
+        return tuple(int(x) for x in text.split())
+    require(isinstance(text,str) and bool(re.fullmatch(r"\{(?:[0-9]+(?:,[0-9]+)*)?\}",text)),
+            "dependency_unresolved")
+    return tuple(int(x) for x in text[1:-1].split(",")) if text!="{}" else ()
+
+def verify_catalog_relationships(data,catalog,relations,types,names):
+    cls=catalog["pg_class"]; constr_class=catalog["pg_constraint"]; trg_class=catalog["pg_trigger"]
+    target_ids=set(names.values())
+    constraints={c["oid"]:c for c in data["constraints"]}
+    endpoints=target_ids|{c[k] for c in constraints.values() for k in ("relation","referenced") if c[k]}
+    cols={(c["relation"],c["column"]):c for c in data["dependency_columns"]}
+    require(len(cols)==len(data["dependency_columns"])
+            and all(r in endpoints and r in relations and c>0 and x["type"] in types
+                    for (r,c),x in cols.items()),"dependency_unresolved")
+    target_cols={(names[c["relation"]],c["number"]):(c["type_oid"],c["identity"]) for c in data["columns"]}
+    require({k:(v["type"],v["identity"]) for k,v in cols.items() if k[0] in target_ids}==target_cols,
+            "dependency_unresolved")
+    ix={x["oid"]:x for x in data["index_catalog"]}
+    require(set(ix)=={o for o,r in relations.items() if r["kind"] in ("i","I")},"dependency_unresolved")
+    for oid,x in ix.items():
+        owner=relations.get(x["relation"],{})
+        require(owner.get("kind") in ("r","p","m","t") and owner.get("owner")==relations[oid]["owner"]
+                and owner.get("namespace")==relations[oid]["namespace"]
+                and 0<x["keys"]<=x["attributes"],"dependency_unresolved")
+    scoped={x["oid"]:x for x in data["indexes"]}
+    require(set(scoped)=={o for o,x in ix.items() if x["relation"] in target_ids},"dependency_unresolved")
+    dep={(x["class"],x["object"],x["sub"],x["refclass"],x["refobject"],x["refsub"],x["kind"])
+         for x in data["dependencies"]}
+    by_object={}
+    for e in dep:
+        by_object.setdefault((e[0],e[1]),[]).append(e)
+    for oid,x in scoped.items():
+        m=ix[oid]
+        require(x["relation_oid"]==names[x["relation"]]==m["relation"] and
+                all(x[k]==m[k] for k in ("valid","ready","unique","columns")) and m["live"],
+                "dependency_unresolved")
+        key=column_numbers(x["columns"],vector=True)
+        require(len(key)==m["attributes"] and all(c==0 or (m["relation"],c) in cols for c in key),
+                "dependency_unresolved")
+        # Ordinary index has automatic relation/column dependencies; a
+        # constraint-owned index instead depends internally on its constraint.
+        edges=by_object.get((cls,oid),())
+        owned=[e for e in edges if e[3]==constr_class and e[6]=="i"]
+        if owned:
+            require(len(owned)==1 and owned[0][2]==owned[0][5]==0
+                    and owned[0][4] in constraints and constraints[owned[0][4]]["index_oid"]==oid
+                    and constraints[owned[0][4]]["relation"]==m["relation"]
+                    and constraints[owned[0][4]]["kind"] in ("p","u","x"),"dependency_unresolved")
+        else:
+            require(any(e[2]==0 and e[3]==cls and e[4]==m["relation"] and e[6]=="a"
+                        and (e[5]==0 or (m["relation"],e[5]) in cols) for e in edges),
+                    "dependency_unresolved")
+        require(not any(e[3]==cls and e[6]=="a" and e[4]!=m["relation"] for e in edges),
+                "dependency_unresolved")
+    for c in constraints.values():
+        kind=c["kind"]; relation=c["relation"]; referenced=c["referenced"]; idx=c["index_oid"]
+        require(kind in ("c","f","p","u","x","t") and (referenced!=0)==(kind=="f")
+                and (idx!=0)==(kind in ("f","p","u","x")),"dependency_unresolved")
+        keys=column_numbers(c["columns"]) if c["columns"] is not None else ()
+        refkeys=column_numbers(c["referenced_columns"]) if c["referenced_columns"] is not None else ()
+        require(all((relation,k) in cols or (k==0 and kind=="x") for k in keys)
+                and all((referenced,k) in cols for k in refkeys)
+                and (kind=="f" or not refkeys),"dependency_unresolved")
+        if kind in ("p","u","x","f"):
+            m=ix.get(idx,{})
+            require(m.get("relation")== (referenced if kind=="f" else relation)
+                    and m.get("live") and m.get("ready") and m.get("valid")
+                    and (kind=="x" or m.get("unique")) and bool(keys),"dependency_unresolved")
+            ikeys=column_numbers(m["columns"],vector=True)[:m["keys"]]
+            require(len(ikeys)==m["keys"] and
+                    ((len(keys)==len(refkeys)==len(ikeys) and len(set(refkeys))==len(refkeys)
+                      and set(refkeys)==set(ikeys)) if kind=="f" else keys==ikeys),
+                    "dependency_unresolved")
+            # For local PK/unique/exclusion constraints conindid is the
+            # constraint-owned index. FK references an independently owned index.
+            edge=(cls,idx,0,constr_class,c["oid"],0,"i")
+            if kind!="f": require(edge in dep,"dependency_unresolved")
+            else:
+                require((constr_class,c["oid"],0,cls,idx,0,"n") in dep,"dependency_unresolved")
+        if kind=="f":
+            # Both referenced and referencing column endpoints must be
+            # represented by actual scoped pg_depend edges.
+            require(all((constr_class,c["oid"],0,cls,relation,k,"a") in dep for k in keys)
+                    and all((constr_class,c["oid"],0,cls,referenced,k,"n") in dep for k in refkeys),
+                    "dependency_unresolved")
+    routine_meta={r["oid"]:r for r in data["routine_catalog"]}
+    for t in data["triggers"]:
+        f=routine_meta.get(t["function"],{})
+        require(f.get("kind")=="f" and f.get("return_oid")==2279 and f.get("args")=="" and f.get("nargs")==0,
+                "dependency_unresolved")
+        rel=names[t["relation"]]; con=t["constraint_oid"]
+        if not con:
+            require(t["constraint_relation"]==t["index_oid"]==0,"dependency_unresolved")
+            continue
+        c=constraints[con]
+        require(t["index_oid"]==c["index_oid"],"dependency_unresolved")
+        if c["kind"]=="f":
+            # FK RI check triggers are on the referencing side, action
+            # triggers on the referenced side; self-FKs are permitted.
+            require(t["internal"] and (rel,t["constraint_relation"]) in
+                    ((c["relation"],c["referenced"]),(c["referenced"],c["relation"])),
+                    "dependency_unresolved")
+        else:
+            require(rel==c["relation"] and t["constraint_relation"]==0,"dependency_unresolved")
+        require(any(e[2]==0 and e[3]==constr_class and e[4]==con and e[5]==0 and e[6] in ("i","a","n")
+                    for e in by_object.get((trg_class,t["oid"]),())),"dependency_unresolved")
+    seqs={x["oid"]:x for x in data["sequence_catalog"]}
+    integer_types={20:"int8",21:"int2",23:"int4"}
+    for oid,row in seqs.items():
+        t=types.get(row["type"],{})
+        require(row["type"] in integer_types and t.get("schema")=="pg_catalog"
+                and t.get("name")==integer_types[row["type"]] and row["cache"]>0,
+                "dependency_unresolved")
+    # Exact sequence -> owning relation/attribute dependency, not just the
+    # existence of a relation with the same sequence name.
+    expected=set()
+    for oid in seqs:
+        owned=[e for e in by_object.get((cls,oid),()) if e[3]==cls and e[6] in ("a","i")]
+        require(len(owned)<=1 and all(e[2]==0 and e[5]>0 and e[4] in relations for e in owned),
+                "dependency_unresolved")
+        if owned and owned[0][4] in target_ids:
+            e=owned[0]; rel=e[4]; col=e[5]; kind=e[6]
+            require((rel,col) in cols and relations[oid]["owner"]==relations[rel]["owner"]
+                    and relations[oid]["namespace"]==relations[rel]["namespace"],"dependency_unresolved")
+            identity=cols[rel,col]["identity"]
+            require((kind=="i")==(identity in ("a","d")) and
+                    (kind!="i" or cols[rel,col]["type"]==seqs[oid]["type"]),"dependency_unresolved")
+            expected.add((oid,rel,col,kind))
+    actual={(x["oid"],names[x["relation"]],x["column"],x["dependency"]) for x in data["sequences"]}
+    require(actual==expected and len(actual)==len(data["sequences"]),"dependency_unresolved")
+    for (rel,col),(_,identity) in target_cols.items():
+        if identity in ("a","d"):
+            require(sum(1 for _,r,c,k in expected if (r,c,k)==(rel,col,"i"))==1,"dependency_unresolved")
+
+def validate_shared_relationships(data,catalog,relations,routines,names,reachable):
+    # PostgreSQL 16 skips referenced pinned roles (OID < 12000), PUBLIC and
+    # ACL mentions of the owner. Index ownership follows its relation.
+    cls=catalog["pg_class"]; proc=catalog["pg_proc"]; ns=catalog["pg_namespace"]
+    role=catalog["pg_authid"]; policy=catalog["pg_policy"]; db=data["database"][0]["oid"]
+    role_ids={r["oid"] for r in data["roles"]}
+    own={(cls,x["oid"]):x["owner"] for x in data["relations"]}
+    own.update({(cls,x["oid"]):relations[x["oid"]]["owner"] for x in data["sequences"]})
+    rpc=data["rpc"][0]; own[(proc,rpc["oid"])]=rpc["owner_oid"]
+    own.update({(ns,x["namespace_oid"]):x["schema_owner"] for x in data["relations"]})
+    expected={(c,o,0,r,"o") for (c,o),r in own.items() if r>=FIRST_UNPINNED_OID}
+    acl_scopes={(c,o,0) for c,o in own if c in (ns,proc) or (c==cls and o in names.values())}
+    acl_scopes|={(cls,names[x["relation"]],x["number"]) for x in data["columns"]}
+    by_name={x["name"]:x for x in data["relations"]}
+    for x in data["target_acl"]:
+        r=by_name[x["relation"]]; key=(ns,r["namespace_oid"],0) if x["scope"]=="schema" else (
+            cls,r["oid"],x["column"] if x["scope"]=="column" else 0)
+        for member in (x["grantor"],x["grantee"]):
+            if member>=FIRST_UNPINNED_OID and member!=own[key[:2]]: expected.add((*key,member,"a"))
+    for x in data["rpc_acl"]:
+        for member in (x["grantor"],x["grantee"]):
+            if member>=FIRST_UNPINNED_OID and member!=rpc["owner_oid"]:
+                expected.add((proc,rpc["oid"],0,member,"a"))
+    policies={x["oid"] for x in data["policies"]}
+    for x in data["policies"]:
+        members=column_numbers(x["roles"])
+        require(set(members)<=role_ids|{0} and len(members)==len(set(members)),"dependency_unresolved")
+        expected|={(policy,x["oid"],0,r,"r") for r in members if r>=FIRST_UNPINNED_OID}
+    actual=set()
+    for x in data["shared_dependencies"]:
+        key=(x["class"],x["object"]); scope=(*key,x["sub"]); kind=x["kind"]
+        if kind=="o" and key in reachable and key[0] in (cls,proc):
+            m=relations if key[0]==cls else routines
+            require(x["refobject"]==m[key[1]]["owner"] and x["sub"]==0 and x["database"]==db,
+                    "dependency_unresolved")
+        if (kind=="o" and key in own or kind=="a" and key in own and key[0] in (cls,proc,ns)
+                and (key[0]!=cls or key[1] in names.values()) or kind=="r" and key[0]==policy and key[1] in policies):
+            require(x["database"]==db and x["refclass"]==role and
+                    (kind!="a" or scope in acl_scopes),"dependency_unresolved")
+            actual.add((*scope,x["refobject"],kind))
+    require(actual==expected,"dependency_unresolved")
+
+
 def dependency_analysis(data):
     catalog={r["name"]:r["oid"] for r in data["catalog_ids"]}
-    require(set(catalog)==CATALOG_CLASSES and len(set(catalog.values()))==len(catalog),
+    require(catalog==CATALOG_OIDS,
             "dependency_unresolved")
     targets={r["oid"] for r in data["relations"]}
     relation_meta={r["oid"]:r for r in data["relation_catalog"]}
@@ -999,10 +1226,20 @@ def dependency_analysis(data):
     require(targets<=relation_meta.keys(),"dependency_unresolved")
     role_ids={r["oid"] for r in data["roles"]}
     relation_names={r["name"]:r["oid"] for r in data["relations"]}
+    namespaces={r["oid"]:r for r in data["namespaces"]}
+    languages={r["oid"]:r for r in data["languages"]}
+    require(all(n["owner"] in role_ids for n in namespaces.values())
+            and all(namespaces.get(r["namespace"],{}).get("name")==r["schema"]
+                    for r in (*relation_meta.values(),*types.values(),*routines.values()))
+            and all(languages.get(r["language_oid"],{}).get("name")==r["language"] for r in routines.values())
+            and all(r["owner"] in role_ids for r in (*routines.values(),*types.values())),
+            "dependency_unresolved")
     for r in data["relations"]:
         m=relation_meta[r["oid"]]
         require(r["name"]==m["schema"]+"."+m["name"] and
-                all(r[k]==m[k] for k in ("kind","owner","partition","persistence")),"dependency_unresolved")
+                all(r[k]==m[k] for k in ("kind","owner","partition","persistence"))
+                and r["namespace_oid"]==m["namespace"]
+                and r["schema_owner"]==namespaces[m["namespace"]]["owner"],"dependency_unresolved")
     require(all(r["owner"] in role_ids for r in relation_meta.values()),"dependency_unresolved")
     require(all(x["relation"] in relation_meta and
                 (x["referenced"]==0 or x["referenced"] in relation_meta)
@@ -1024,6 +1261,7 @@ def dependency_analysis(data):
     require(all({x["source"],x["target"]}<=types.keys() and
                 (x["function"]==0 or x["function"] in routines) for x in data["casts"]),
             "dependency_unresolved")
+    verify_catalog_relationships(data,catalog,relation_meta,types,relation_names)
     # Generic graph from the complete bounded OID-edge inventory. Start with
     # scoped relations, routines, attached objects, column types and event
     # triggers; expand outgoing edges recursively and direct incoming edges
@@ -1032,6 +1270,7 @@ def dependency_analysis(data):
     anchors={(catalog["pg_class"],x) for x in targets}
     anchors.update((catalog["pg_class"],x[k]) for x in data["constraints"] for k in ("relation","referenced") if x[k])
     anchors.update((catalog["pg_class"],x["constraint_relation"]) for x in data["triggers"] if x["constraint_relation"])
+    anchors.update((catalog["pg_class"],x["index_oid"]) for x in data["constraints"]+data["triggers"] if x["index_oid"])
     anchors.update((catalog["pg_class"],x["oid"]) for x in data["sequences"])
     for key,klass in (("routines","pg_proc"),("constraints","pg_constraint"),("indexes","pg_class"),
                        ("triggers","pg_trigger"),("rules","pg_rewrite"),("policies","pg_policy"),
@@ -1097,13 +1336,11 @@ def dependency_analysis(data):
             "dependency_unresolved")
     shared=[x for x in data["shared_dependencies"] if (x["class"],x["object"]) in reachable]
     for x in data["shared_dependencies"]:
-        require((x["kind"] not in ("o","a","i","r") or
+        require(x["kind"] in ("o","a","i","r","t") and
+                (x["kind"] not in ("o","a","i","r") or
                 (x["refclass"]==catalog["pg_authid"] and x["refobject"] in role_ids))
                 and (x["kind"]!="t" or x["refclass"]==catalog["pg_tablespace"]),"dependency_unresolved")
-    for x in shared:
-        if x["kind"]=="o" and x["class"] in (catalog["pg_class"],catalog["pg_proc"]):
-            objects=relation_meta if x["class"]==catalog["pg_class"] else routines
-            require(x["refobject"]==objects[x["object"]]["owner"],"dependency_unresolved")
+    validate_shared_relationships(data,catalog,relation_meta,routines,relation_names,reachable)
     return {"status":"INVENTORY_ONLY_NOT_SIDE_EFFECT_CLEARANCE",
             "reachable_shared_dependencies":shared,
             "reachable_oid_pairs":sorted(reachable),
@@ -1120,7 +1357,8 @@ def dependency_analysis(data):
             "outstanding":["dynamic_sql_and_wrapper_paths","foreign_keys_and_additional_relation_triggers",
                            "custom_types_casts_and_extension_hooks","jobs_webhooks_external_effects",
                            "publication_and_subscription_effects","quiet_window_independent_attestation",
-                           "seed_data_and_migration_integrity","nonrollbackable_sequence_advances"]}
+                           "seed_data_and_migration_integrity","nonrollbackable_sequence_advances",
+                           "additional_scope_and_initial_acl_shared_dependencies_require_review"]}
 
 def review_contract(data):
     require(set(data)==set(STRUCTURAL_QUERIES),"contract_mismatch")
@@ -1134,7 +1372,8 @@ def review_contract(data):
             and rpc["defaults"]==5 and rpc["strict"] is False and rpc["parallel"]=="u"
             and rpc["empty_search_path"] is True and rpc["args"]==" ".join(map(str,ARG_OIDS))
             and rpc["all_args"] is None and rpc["modes"] is None and rpc["sql_body"] is None
-            and rpc["transforms"] is None and rpc["support"]==0 and not rpc["leakproof"],
+            and rpc["transforms"] is None and rpc["support"]==rpc["variadic"]==0 and not rpc["leakproof"]
+            and rpc["config"]==r'{"search_path=\"\""}',
             "rpc_mismatch")
     require(not any(rpc[k] for k in ("anon_execute","authenticated_execute","public_execute")),
             "privilege_exposed")
@@ -1177,9 +1416,41 @@ def review_contract(data):
             and rpc_record["config"]==rpc["config"]
             and all(rpc_record[k]==rpc[k] for k in ("arg_names","cost","rows","support","transforms","leakproof")), "rpc_mismatch")
     routine_meta={r["oid"]:r for r in data["routine_catalog"]}
-    require(all(r["oid"] in routine_meta and all(r[k]==routine_meta[r["oid"]][k]
-            for k in ("schema","name","kind","owner","language","return_oid","args","support","definer","volatility"))
-                for r in data["routines"]),"dependency_unresolved")
+    # RPC, scoped routine, generic routine rows must be mutually consistent.
+    common=("schema","name","kind","owner","language","return_oid","args","support",
+            "definer","volatility","namespace","language_oid","strict","set_return","parallel",
+            "variadic","nargs","defaults","all_args","modes","config","transforms","leakproof",
+            "arg_names","cost","rows")
+    for r in data["routines"]:
+        m=routine_meta.get(r["oid"],{})
+        require(all(r[k]==m.get(k) for k in common) and
+                m.get("has_binary") is (r["raw_binary"] is not None) and
+                m.get("has_sql_body") is (r["raw_sql_body"] is not None) and
+                (r["language"]!="internal" or m.get("internal_source")==r["raw_source"]),
+                "rpc_mismatch" if r["oid"]==rpc["oid"] else "dependency_unresolved")
+    require(all(rpc_record[k]==rpc[k] for k in ("set_return","strict","parallel","variadic","nargs","defaults",
+                "all_args","modes","language_oid")) and rpc_record["namespace"]==rpc["namespace_oid"],
+                "rpc_mismatch")
+    namespaces={n["oid"]:n for n in data["namespaces"]}
+    languages={l["oid"]:l for l in data["languages"]}
+    require(len({n["name"] for n in namespaces.values()})==len(namespaces)
+            and len({l["name"] for l in languages.values()})==len(languages)
+            and namespaces.get(rpc["namespace_oid"],{}).get("name")=="public"
+            and namespaces[rpc["namespace_oid"]]["owner"]==rpc["schema_owner"]
+            and languages.get(rpc["language_oid"],{}).get("name")=="plpgsql"
+            and languages[rpc["language_oid"]]["procedural"] is True
+            and languages[rpc["language_oid"]]["trusted"] is True
+            and languages[rpc["language_oid"]]["handler"] in routine_meta
+            and languages[rpc["language_oid"]]["handler"]!=0,
+            "rpc_mismatch")
+    handler=routine_meta[languages[rpc["language_oid"]]["handler"]]
+    # Standard PG16 PL/pgSQL extension identity; dynamically assigned OIDs
+    # are tied to their independent catalog anchors, not guessed.
+    require((handler["schema"],handler["namespace"],handler["name"],handler["kind"],
+             handler["language"],handler["language_oid"],handler["return_oid"],handler["args"],
+             handler["nargs"],handler["has_binary"],handler["has_sql_body"])==
+            ("pg_catalog",11,"plpgsql_call_handler","f","c",13,2280,"",0,True,False),
+            "rpc_mismatch")
     return {"privileges":privileges,"target_rights":reconcile_target_rights(data,privileges),
             "dependencies":dependency_analysis(data)}
 
@@ -1203,12 +1474,22 @@ def approve_definition(data,approved_digest,approved):
             and [m.groups() for m in matches]==expected,"deparse_unproven")
     types={t["oid"]:t for t in data["types"]}
     routines={r["oid"]:r for r in data["routine_catalog"]}
-    for oid,(name,in_name,out_name) in BUILTIN_TYPES.items():
+    cstring=types.get(2275,{})
+    require(tuple(cstring.get(k) for k in ("schema","name","kind","category","length","byval","collation",
+                 "owner","namespace","defined","input","output"))==
+            ("pg_catalog","cstring","p","P","-2",False,0,10,11,True,2292,2293)
+            and not any(cstring.get(k,1) for k in ("base","element","relation","typmodin","typmodout"))
+            and cstring.get("raw_default") is None and cstring.get("default") is None
+            and any(n["oid"]==11 and n["name"]=="pg_catalog" and n["owner"]==10 for n in data["namespaces"])
+            and any(l["oid"]==12 and l["name"]=="internal" and not l["procedural"] and not l["trusted"]
+                    and l["handler"]==0 for l in data["languages"]),
+            "deparse_unproven")
+    for oid,(name,in_name,out_name) in {**BUILTIN_TYPES,2275:("cstring","cstring_in","cstring_out")}.items():
         t=types.get(oid,{})
-        require(t.get("schema")=="pg_catalog" and t.get("name")==name and t.get("kind")=="b"
+        require(t.get("schema")=="pg_catalog" and t.get("name")==name and t.get("kind")==("p" if oid==2275 else "b")
                 and (t.get("owner"),t.get("namespace"),t.get("defined"))==(10,11,True)
-                and tuple(t.get(k) for k in ("category","length","byval","collation"))==BUILTIN_LAYOUT[oid]
-                and (t.get("input"),t.get("output"))==BUILTIN_IO_OIDS[oid]
+                and tuple(t.get(k) for k in ("category","length","byval","collation"))==({**BUILTIN_LAYOUT,2275:("P","-2",False,0)})[oid]
+                and (t.get("input"),t.get("output"))==({**BUILTIN_IO_OIDS,2275:(2292,2293)})[oid]
                 and not any(t.get(k,1) for k in ("base","element","relation","typmodin","typmodout"))
                 and t.get("raw_default") is None and t.get("default") is None,
                 "deparse_unproven")
@@ -1222,8 +1503,8 @@ def approve_definition(data,approved_digest,approved):
                     and r.get("return_oid")== (oid if field=="input" else 2275)
                     and r.get("volatility")=="i" and r.get("strict") is True
                     and r.get("set_return") is False and r.get("parallel")=="s"
-                    and r.get("variadic")==r.get("defaults")==0
-                    and all(r.get(k) is None for k in ("all_args","modes","config","transforms"))
+                    and r.get("variadic")==r.get("defaults")==0 and r.get("nargs")==1
+                    and all(r.get(k) is None for k in ("all_args","modes","config","transforms","arg_names"))
                     and all(r.get(k) is False for k in ("has_binary","has_sql_body","leakproof")),
                     "deparse_unproven")
     # PostgreSQL server/plugin safety, exact RPC body/ACL and reviewed privileged
@@ -1471,7 +1752,7 @@ def validate_prior(fd,run_id,approved_inventory,approved_metadata,approved_statu
             else:
                 require(report["value"]=="backend_absent" and report["absence_observed"] is True
                         and report["inventory_sha256"] is None,"inventory_drift")
-        require(status["collection"]["identity"][:2]!=status["verification"]["identity"][:2],"inventory_drift")
+        require(distinct_backends(status["collection"]["identity"],status["verification"]["identity"],run_id),"inventory_drift")
         data=meta["catalogs"]
         require(set(data)==set(STRUCTURAL_QUERIES),"inventory_drift")
         for k,q in STRUCTURAL_QUERIES.items():
@@ -1564,6 +1845,8 @@ def session_work(phase,tag,password,ca,ca_sha,folderfd,identity,notify,stage,pro
         version=check_connection(conn,active_tag)
         require(version==prov.get("reviewed_server_version"),"unsupported_server")
         backend=read_identity(conn,active_tag)
+        if phase=="verify":
+            require(distinct_backends(identity,backend,tag),"identity_invalid")
         report["trusted_identity"]=True
         notify(backend)
         if phase=="collect":
@@ -1633,12 +1916,68 @@ def worker(ch,phase,tag,password,ca,ca_sha,identity,stage,prov,approved_digest,a
         ch.close()
 
 def stop_worker(proc):
+    # Continue the bounded escalation even if an individual signal or join
+    # fails. Never signal a PID unless the owned process is positively alive.
+    uncertain=False
     for action in (lambda:os.kill(proc.pid,signal.SIGINT),proc.terminate,proc.kill):
-        if not proc.is_alive(): break
-        try: action()
-        except ProcessLookupError: pass
-        proc.join(STOP_GRACE)
-    return not proc.is_alive()
+        try:
+            alive=proc.is_alive()
+        except BaseException:
+            uncertain=True
+            alive=None
+        if alive is False: break
+        if alive is True:
+            try: action()
+            except ProcessLookupError: pass
+            except BaseException: uncertain=True
+        try: proc.join(STOP_GRACE)
+        except BaseException: uncertain=True
+    try: reaped=not proc.is_alive() and proc.exitcode is not None
+    except BaseException: reaped=False; uncertain=True
+    if uncertain: raise Blocked("cleanup_uncertain")
+    return reaped
+
+def finish_worker(proc,channels,launched=False):
+    # Independent best-effort close, reap and process-handle close. A failure
+    # in one cleanup action cannot suppress the primary phase error or skip
+    # the remaining cleanup. No unbounded join and no retry of a DB connection.
+    cleanup=[]; reaped=False; mask=None
+    def attempt(fn):
+        try: fn()
+        except BaseException: cleanup.append("cleanup_uncertain")
+    try:
+        try: mask=signal.pthread_sigmask(signal.SIG_BLOCK,{signal.SIGINT,signal.SIGTERM})
+        except BaseException: cleanup.append("cleanup_uncertain")
+        for ch in channels:
+            if ch is not None: attempt(ch.close)
+        if proc is None:
+            reaped=True
+        else:
+            try:
+                started=launched or proc.pid is not None
+                if started:
+                    try: reaped=stop_worker(proc)
+                    except BaseException:
+                        cleanup.append("cleanup_uncertain")
+                        # stop_worker has attempted bounded escalation. Observe
+                        # final state only; do not signal again here.
+                        reaped=not proc.is_alive() and proc.exitcode is not None
+                else: reaped=True
+            except BaseException: cleanup.append("cleanup_uncertain")
+            if reaped: attempt(proc.close)
+            else: cleanup.append("cleanup_uncertain")
+    finally:
+        if mask is not None: attempt(lambda:signal.pthread_sigmask(signal.SIG_SETMASK,mask))
+    return reaped,sorted(set(cleanup))
+
+def evidence_failure_code(exc):
+    if isinstance(exc,(Blocked,KeyboardInterrupt)): return code_of(exc)
+    return "evidence_failed"
+
+def raise_finalization(primary,cleanup):
+    if cleanup:
+        raise PhaseFailure(primary or "cleanup_uncertain",tuple(sorted(set(cleanup)))) from None
+    if primary: raise Blocked(primary) from None
 
 def validate_report(report,phase,identity):
     keys=report_template()
@@ -1673,14 +2012,15 @@ def supervise(phase,tag,password,ca,ca_sha,folderfd,identity,stage,prov,approved
     result=phase_template()
     require(phase in ("collect","verify") and bool(RUN_ID.fullmatch(tag)),"worker_protocol")
     if phase=="verify": validate_identity(identity,tag)
-    ctx=multiprocessing.get_context("spawn")
-    parent,child=socket.socketpair(socket.AF_UNIX,socket.SOCK_SEQPACKET)
-    proc=ctx.Process(target=entry,args=(child,phase,tag,password,ca,ca_sha,
-                                      identity,stage,prov,approved_digest,approved))
+    parent=child=proc=None
     deadline=time.monotonic()+(PHASE_SECONDS if phase=="collect" else VERIFY_PHASE_SECONDS)
     launched=False
     try:
         require(not STOP_REQUESTED,"operator_interrupted")
+        ctx=multiprocessing.get_context("spawn")
+        parent,child=socket.socketpair(socket.AF_UNIX,socket.SOCK_SEQPACKET)
+        proc=ctx.Process(target=entry,args=(child,phase,tag,password,ca,ca_sha,
+                                          identity,stage,prov,approved_digest,approved))
         proc.start(); launched=True; child.close()
         require(not STOP_REQUESTED,"operator_interrupted")
         send_folder(parent,folderfd,deadline)
@@ -1690,6 +2030,8 @@ def supervise(phase,tag,password,ca,ca_sha,folderfd,identity,stage,prov,approved
         if msg.get("kind")=="identity":
             require(set(msg)=={"kind","value"},"worker_protocol")
             result["identity"]=validate_identity(msg["value"],tag if phase=="collect" else tag+"-verify")
+            if phase=="verify":
+                require(distinct_backends(identity,result["identity"],tag),"identity_invalid")
             require(not STOP_REQUESTED,"operator_interrupted")
             send(parent,{"kind":"continue"},deadline); result["continued"]=True
             msg=receive(parent,deadline,interruptible=True)
@@ -1702,19 +2044,7 @@ def supervise(phase,tag,password,ca,ca_sha,folderfd,identity,stage,prov,approved
         result["supervisor_failure"]=("worker_timeout" if isinstance(exc,TimeoutError) else
             "worker_protocol" if isinstance(exc,(OSError,ValueError,TypeError,KeyError,AttributeError)) else code_of(exc))
     finally:
-        mask=signal.pthread_sigmask(signal.SIG_BLOCK,{signal.SIGINT,signal.SIGTERM})
-        try:
-            parent.close(); child.close()
-            if launched or proc.pid is not None:
-                try: result["worker_reaped"]=stop_worker(proc)
-                except BaseException: result["supervisor_cleanup_failures"].append("cleanup_uncertain")
-                if result["worker_reaped"]: proc.close()
-                else: result["supervisor_cleanup_failures"].append("cleanup_uncertain")
-            else:
-                result["worker_reaped"]=True
-                proc.close()
-        finally:
-            signal.pthread_sigmask(signal.SIG_SETMASK,mask)
+        result["worker_reaped"],result["supervisor_cleanup_failures"]=finish_worker(proc,(parent,child),launched)
     return result
 
 def open_folder_worker(ch,root,run_id,create):
@@ -1732,27 +2062,30 @@ def open_folder_worker(ch,root,run_id,create):
         ch.close()
 
 def bounded_open(root,run_id=None,*,create=False):
-    ctx=multiprocessing.get_context("spawn")
-    parent,child=socket.socketpair(socket.AF_UNIX,socket.SOCK_SEQPACKET)
-    proc=ctx.Process(target=open_folder_worker,args=(child,root if run_id is None else None,run_id,create))
+    parent=child=proc=fd=None
+    launched=False; primary=None; prior_cleanup=[]
     deadline=time.monotonic()+EVIDENCE_SECONDS
-    fd=None
     try:
-        proc.start(); child.close()
+        ctx=multiprocessing.get_context("spawn")
+        parent,child=socket.socketpair(socket.AF_UNIX,socket.SOCK_SEQPACKET)
+        proc=ctx.Process(target=open_folder_worker,args=(child,root if run_id is None else None,run_id,create))
+        proc.start(); launched=True; child.close()
         if run_id is not None: send_folder(parent,root,deadline)
         fd=receive_folder(parent,deadline,verify=False)
         proc.join(min(STOP_GRACE,remaining(deadline)))
         require(not proc.is_alive() and proc.exitcode==0,"evidence_failed")
-        result=fd; fd=None
-        return result
-    except BaseException:
-        raise Blocked("evidence_failed") from None
+    except BaseException as exc:
+        primary=evidence_failure_code(exc)
+        if isinstance(exc,PhaseFailure): prior_cleanup.extend(exc.cleanup)
     finally:
-        if fd is not None: os.close(fd)
-        parent.close(); child.close()
-        if proc.pid is not None:
-            require(stop_worker(proc),"cleanup_uncertain")
-        proc.close()
+        _,cleanup=finish_worker(proc,(parent,child),launched)
+        cleanup.extend(prior_cleanup)
+        if primary or cleanup:
+            if fd is not None:
+                try: os.close(fd)
+                except BaseException: cleanup.append("cleanup_uncertain")
+            raise_finalization(primary,cleanup)
+    return fd
 
 def evidence_worker(ch,operation,args):
     fd=None
@@ -1771,16 +2104,16 @@ def evidence_worker(ch,operation,args):
         ch.close()
 
 def bounded_evidence(fd,operation,args=None,*,entry=evidence_worker):
-    # Potentially blocking file reads/writes/fsync and prior verification are
-    # supervised separately from DB worker. A failed/missing final receipt
-    # is HOLD, never a successful collection. SIGINT is deferred by parent.
-    ctx=multiprocessing.get_context("spawn")
-    parent,child=socket.socketpair(socket.AF_UNIX,socket.SOCK_SEQPACKET)
-    proc=ctx.Process(target=entry,args=(child,operation,args))
+    # Supervise evidence separately; preserve original failure and cleanup
+    # uncertainty, even if a stop/join/socket or process-handle close fails.
+    parent=child=proc=None
+    launched=False; primary=None; value=None; prior_cleanup=[]
     deadline=time.monotonic()+EVIDENCE_SECONDS
-    failure=None
     try:
-        proc.start(); child.close()
+        ctx=multiprocessing.get_context("spawn")
+        parent,child=socket.socketpair(socket.AF_UNIX,socket.SOCK_SEQPACKET)
+        proc=ctx.Process(target=entry,args=(child,operation,args))
+        proc.start(); launched=True; child.close()
         send_folder(parent,fd,deadline)
         msg=receive(parent,deadline)
         if set(msg)=={"kind","code"} and msg["kind"]=="failure" and msg["code"] in CODES:
@@ -1788,19 +2121,15 @@ def bounded_evidence(fd,operation,args=None,*,entry=evidence_worker):
         require(msg.get("kind")=="result" and set(msg)=={"kind","value"},"evidence_failed")
         proc.join(min(STOP_GRACE,remaining(deadline)))
         require(not proc.is_alive() and proc.exitcode==0,"evidence_failed")
-        return msg["value"]
-    except Blocked as exc:
-        failure=exc.code
-        raise
-    except BaseException:
-        failure="evidence_failed"
-        raise Blocked(failure) from None
+        value=msg["value"]
+    except BaseException as exc:
+        primary=evidence_failure_code(exc)
+        if isinstance(exc,PhaseFailure): prior_cleanup.extend(exc.cleanup)
     finally:
-        parent.close(); child.close()
-        if proc.pid is not None:
-            if not stop_worker(proc):
-                raise PhaseFailure(failure or "evidence_failed",("cleanup_uncertain",))
-        proc.close()
+        _,cleanup=finish_worker(proc,(parent,child),launched)
+        cleanup.extend(prior_cleanup)
+        raise_finalization(primary,cleanup)
+    return value
 
 TRUST_FAILURES=frozenset(("unsafe_environment","runtime_mismatch","ca_invalid","connection_failed",
     "connection_mismatch","unsupported_server","settings_mismatch","identity_invalid",
@@ -1844,9 +2173,9 @@ def execute_collection(password,ca,ca_sha,folderfd,tag,stage,prov,approved_diges
         if eligible_verifier(collected) and not STOP_REQUESTED:
             verified=supervisor("verify",tag,password,ca,ca_sha,folderfd,collected["identity"],stage,prov)
             f,c=phase_failures(verified); failures.extend(f); cleanup.extend(c)
-            absence=(clean_phase(verified) and verified["report"]["absence_observed"]
-                     and verified["identity"] is not None and
-                     tuple(verified["identity"][:2])!=tuple(collected["identity"][:2]))
+            distinct=verified["identity"] is not None and distinct_backends(collected["identity"],verified["identity"],tag)
+            if verified["identity"] is not None and not distinct: failures.append("identity_invalid")
+            absence=clean_phase(verified) and verified["report"]["absence_observed"] and distinct
             if not absence: cleanup.append("cleanup_uncertain")
             disposition="EXACT_IDENTITY_ABSENT" if absence else "INDEPENDENT_CHECK_UNCERTAIN"
         else:
@@ -1867,6 +2196,7 @@ def execute_collection(password,ca,ca_sha,folderfd,tag,stage,prov,approved_diges
             failures.append("evidence_failed")
     except BaseException as exc:
         failures.append(code_of(exc)); cleanup.append("cleanup_uncertain")
+        if isinstance(exc,PhaseFailure): cleanup.extend(exc.cleanup)
     finally:
         if STOP_REQUESTED: failures.append("operator_interrupted")
         ok=not failures and not cleanup and absence and clean_phase(collected)
@@ -1902,12 +2232,23 @@ def preconnection_deadline(seconds):
     # database phase, where interrupts must allow bounded cleanup.
     def stop(sig,_frame):
         raise Blocked("deadline_exceeded" if sig==signal.SIGALRM else "operator_interrupted")
-    old={sig:signal.signal(sig,stop) for sig in (signal.SIGALRM,signal.SIGINT,signal.SIGTERM)}
-    signal.setitimer(signal.ITIMER_REAL,seconds)
-    try: yield
+    old={}; primary=None; cleanup=[]
+    try:
+        for sig in (signal.SIGALRM,signal.SIGINT,signal.SIGTERM):
+            old[sig]=signal.signal(sig,stop)
+        signal.setitimer(signal.ITIMER_REAL,seconds)
+        yield
+    except BaseException as exc:
+        primary=code_of(exc)
+        if isinstance(exc,PhaseFailure): cleanup.extend(exc.cleanup)
+        raise
     finally:
-        signal.setitimer(signal.ITIMER_REAL,0)
-        for sig,handler in old.items(): signal.signal(sig,handler)
+        try: signal.setitimer(signal.ITIMER_REAL,0)
+        except BaseException: cleanup.append("cleanup_uncertain")
+        for sig,handler in old.items():
+            try: signal.signal(sig,handler)
+            except BaseException: cleanup.append("cleanup_uncertain")
+        if cleanup: raise_finalization(primary,cleanup)
 
 def main(argv=None):
     global STOP_REQUESTED
@@ -1972,10 +2313,17 @@ def main(argv=None):
         rootfd=bounded_open(args.evidence_root)
         if args.stage=="definition":
             fd=bounded_open(rootfd,args.approved_structural_run)
+            prior_failure=None; prior_cleanup=[]
             try:
                 require(bounded_evidence(fd,"prior",(args.approved_structural_run,args.approved_inventory_sha256,
                     args.approved_metadata_sha256,args.approved_status_sha256,prov)) is True,"approval_required")
-            finally: os.close(fd)
+            except BaseException as exc:
+                prior_failure=code_of(exc)
+                if isinstance(exc,PhaseFailure): prior_cleanup.extend(exc.cleanup)
+            finally:
+                try: os.close(fd)
+                except BaseException: prior_cleanup.append("cleanup_uncertain")
+            raise_finalization(prior_failure,prior_cleanup)
             prov={**prov,"definition_approval":{"prior_run":args.approved_structural_run,
                 "inventory_sha256":args.approved_inventory_sha256,"metadata_sha256":args.approved_metadata_sha256,
                 "status_sha256":args.approved_status_sha256,"operator_confirmed_prior_exit_and_safety":True}}
@@ -1996,13 +2344,22 @@ def main(argv=None):
               "HOLD: collection or cleanup incomplete; inspect private status locally.")
         return 0 if ok else 1
     except BaseException as exc:
-        print("HOLD:",code_of(exc),file=sys.stderr)
+        print("HOLD:",code_of(exc),"; cleanup categories:",
+              ",".join(exc.cleanup) if isinstance(exc,PhaseFailure) else "none",file=sys.stderr)
         return 1
     finally:
         password=None
-        if folderfd is not None: os.close(folderfd)
-        if rootfd is not None: os.close(rootfd)
-        for sig,handler in previous.items(): signal.signal(sig,handler)
+        final_cleanup=False
+        for fd in (folderfd,rootfd):
+            if fd is not None:
+                try: os.close(fd)
+                except BaseException: final_cleanup=True
+        for sig,handler in previous.items():
+            try: signal.signal(sig,handler)
+            except BaseException: final_cleanup=True
+        if final_cleanup:
+            print("HOLD: finalization cleanup_uncertain",file=sys.stderr)
+            return 1
 
 if __name__=="__main__":
     raise SystemExit(main())
