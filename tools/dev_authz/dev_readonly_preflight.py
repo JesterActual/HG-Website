@@ -1126,10 +1126,35 @@ def verify_plpgsql_catalog(data):
         require(exact_routine(r,name=name,language="internal",language_oid=12,return_oid=ret,args=args,
                     strict=strict,volatility="i",parallel="s",owner=10)
                 and r.get("internal_source")==name and r.get("has_binary") is False,"rpc_mismatch")
-    for oid,name,kind in ((2278,"void","p"),(2281,"internal","p"),(26,"oid","b")):
+    # Exact PG16 declaration types (internal is pointer-sized on the
+    # reviewed 64-bit server baseline) and bytea, the binary I/O result.
+    # Validate every projected layout/I/O field, not merely type names/OIDs.
+    # The fixed type query suppresses defaults for non-target-column types;
+    # these checks do not claim those uncollected defaults were inspected.
+    declarations=(
+        (2278,"void","p","P","4",True,2298,2299,3120,3121,
+         ("void_in","void_out","void_recv","void_send")),
+        (2281,"internal","p","P","8",True,2304,2305,0,0,
+         ("internal_in","internal_out",None,None)),
+        (26,"oid","b","N","4",True,1798,1799,2418,2419,
+         ("oidin","oidout","oidrecv","oidsend")),
+        (17,"bytea","b","U","-1",False,1244,31,2412,2413,
+         ("byteain","byteaout","bytearecv","byteasend")),
+    )
+    for oid,name,kind,category,length,byval,inp,out,recv,send,symbols in declarations:
         t=types.get(oid,{})
-        require((t.get("schema"),t.get("name"),t.get("kind"),t.get("owner"),t.get("namespace"),t.get("defined"))==
-                ("pg_catalog",name,kind,10,11,True),"rpc_mismatch")
+        require(tuple(t.get(k) for k in ("schema","name","kind","category","length","byval",
+                    "owner","namespace","defined","input","output","receive","send","collation"))==
+                ("pg_catalog",name,kind,category,length,byval,10,11,True,inp,out,recv,send,0)
+                and all(t.get(k)==0 for k in ("base","element","relation","typmodin","typmodout"))
+                and t.get("raw_default") is None and t.get("default") is None,"rpc_mismatch")
+        for rid,symbol,ret,arg in zip((inp,out,recv,send),symbols,(oid,2275,oid,17),(2275,oid,2281,oid)):
+            if not rid: continue
+            r=routines.get(rid,{})
+            require(exact_routine(r,name=symbol,language="internal",language_oid=12,return_oid=ret,
+                        args=str(arg),strict=rid!=2304,volatility="i",parallel="s",owner=10)
+                    and r.get("internal_source")==symbol and r.get("has_binary") is False
+                    and r.get("standard_plpgsql_symbol") is None,"rpc_mismatch")
 
 # Fixed builtin RI OIDs per pg_proc.dat. Scope is ordinary nonpartitioned
 # relations only; outside endpoints remain in the explicit review ledger.
@@ -1182,35 +1207,54 @@ def verify_catalog_relationships(data,catalog,relations,types,names):
     for e in dep:
         by_object.setdefault((e[0],e[1]),[]).append(e)
         by_reference.setdefault((e[3],e[4]),[]).append(e)
+    def checked_relation_edges(edges):
+        # Index, constraint and trigger objects are whole objects. Only
+        # relation references may carry column subobject IDs. Every scoped
+        # reference must resolve against the independent positive-attnum
+        # inventory; uncollected external columns remain unsupported (HOLD).
+        require(all(e[2]==0 and (e[3]==cls or e[5]==0) for e in edges),"dependency_unresolved")
+        rel_edges={e for e in edges if e[3]==cls}
+        require(all(e[4] in relations and (e[5]==0 or (e[4],e[5]) in cols)
+                    for e in rel_edges),"dependency_unresolved")
+        return rel_edges
+
     for oid,x in scoped.items():
         m=ix[oid]
         require(x["relation_oid"]==names[x["relation"]]==m["relation"] and
                 all(x[k]==m[k] for k in ("valid","ready","unique","columns")) and m["live"],
                 "dependency_unresolved")
         key=column_numbers(x["columns"],vector=True)
-        require(len(key)==m["attributes"] and all(c==0 or (m["relation"],c) in cols for c in key),
-                "dependency_unresolved")
-        # Ordinary index has automatic relation/column dependencies; a
-        # constraint-owned index instead depends internally on its constraint.
+        require(len(key)==m["attributes"] and all(c==0 or (m["relation"],c) in cols for c in key)
+                and all(c>0 for c in key[m["keys"]:])
+                and (0 in key)==(x["raw_expression"] is not None),"dependency_unresolved")
+        # index.c: plain index directly depends on its simple key/include
+        # columns (whole table if none); a constraint index instead has an
+        # internal edge to its constraint. Expression/predicate dependencies
+        # are additional, not replacements for either ownership path.
         edges=by_object.get((cls,oid),())
-        owned=[e for e in edges if e[3]==constr_class and e[6]=="i"]
-        if owned:
-            require(len(owned)==1 and owned[0][2]==owned[0][5]==0
-                    and owned[0][4] in constraints and constraints[owned[0][4]]["index_oid"]==oid
-                    and constraints[owned[0][4]]["relation"]==m["relation"]
-                    and constraints[owned[0][4]]["kind"] in ("p","u","x"),"dependency_unresolved")
-        else:
-            # index.c records every directly indexed/include attnum;
-            # expression-only indexes require at least the table-level edge.
-            required={c for c in key if c} or {0}
-            require(all((cls,oid,0,cls,m["relation"],c,"a") in dep for c in required)
-                    and all(e[2]==0 and (e[5]==0 or (m["relation"],e[5]) in cols)
-                            for e in edges if e[3]==cls and e[6]=="a"),
-                    "dependency_unresolved")
-        require(not any(e[3]==cls and e[6]=="a" and e[4]!=m["relation"] for e in edges),
+        rel_edges=checked_relation_edges(edges)
+        owned={e for e in edges if e[3]==constr_class}
+        expression=x["raw_expression"] is not None or x["raw_predicate"] is not None
+        auto={e for e in rel_edges if e[6]=="a"}
+        normal=rel_edges-auto
+        require(all(e[4]==m["relation"] for e in auto) and
+                all(expression and e[6]=="n" and e[4]!=m["relation"] for e in normal),
                 "dependency_unresolved")
+        if owned:
+            require(len(owned)==1,"dependency_unresolved")
+            owner_edge=next(iter(owned))
+            c=constraints.get(owner_edge[4],{})
+            require(owner_edge[2]==owner_edge[5]==0 and owner_edge[6]=="i"
+                    and c.get("index_oid")==oid and c.get("relation")==m["relation"]
+                    and c.get("kind") in ("p","u","x")
+                    and (not expression or c["kind"]=="x")
+                    and (expression or not auto),"dependency_unresolved")
+        else:
+            required={(cls,oid,0,cls,m["relation"],c,"a") for c in ({a for a in key if a} or {0})}
+            require(required<=auto and (expression or auto==required),"dependency_unresolved")
     for c in constraints.values():
         kind=c["kind"]; relation=c["relation"]; referenced=c["referenced"]; idx=c["index_oid"]
+        oid=c["oid"]
         require(kind in ("c","f","p","u","x") and (not c["deferred"] or c["deferrable"]) and (referenced!=0)==(kind=="f")
                 and (idx!=0)==(kind in ("f","p","u","x")),"dependency_unresolved")
         keys=column_numbers(c["columns"]) if c["columns"] is not None else ()
@@ -1218,28 +1262,44 @@ def verify_catalog_relationships(data,catalog,relations,types,names):
         require(all((relation,k) in cols or (k==0 and kind=="x") for k in keys)
                 and all((referenced,k) in cols for k in refkeys)
                 and (kind=="f" or not refkeys),"dependency_unresolved")
+        edges=by_object.get((constr_class,oid),())
+        rel_edges=checked_relation_edges(edges)
+        owner_keys=keys
+        required_normal=set()
         if kind in ("p","u","x","f"):
             m=ix.get(idx,{})
             require(m.get("relation")== (referenced if kind=="f" else relation)
                     and m.get("live") and m.get("ready") and m.get("valid")
                     and (kind=="x" or m.get("unique")) and bool(keys),"dependency_unresolved")
-            ikeys=column_numbers(m["columns"],vector=True)[:m["keys"]]
-            require(len(ikeys)==m["keys"] and
+            allkeys=column_numbers(m["columns"],vector=True)
+            ikeys=allkeys[:m["keys"]]
+            require(len(allkeys)==m["attributes"] and len(ikeys)==m["keys"] and
                     ((len(keys)==len(refkeys)==len(ikeys) and len(set(refkeys))==len(refkeys)
                       and set(refkeys)==set(ikeys)) if kind=="f" else keys==ikeys),
                     "dependency_unresolved")
-            # For local PK/unique/exclusion constraints conindid is the
-            # constraint-owned index. FK references an independently owned index.
-            edge=(cls,idx,0,constr_class,c["oid"],0,"i")
-            if kind!="f": require(edge in dep,"dependency_unresolved")
+            # pg_constraint.c stores conkey for key columns, but registers
+            # automatic ownership for constraintNTotalKeys (including INCLUDE
+            # and zero/whole-table for exclusion expressions). PostgreSQL
+            # deduplicates a whole-relation address when a column address
+            # exists in the same batch (dependency.c).
+            if kind!="f":
+                require((cls,idx,0,constr_class,oid,0,"i") in dep
+                        and all(k>0 and (relation,k) in cols for k in allkeys[m["keys"]:]),
+                        "dependency_unresolved")
+                owner_keys=allkeys
             else:
-                require((constr_class,c["oid"],0,cls,idx,0,"n") in dep,"dependency_unresolved")
-        if kind=="f":
-            # Both referenced and referencing column endpoints must be
-            # represented by actual scoped pg_depend edges.
-            require(all((constr_class,c["oid"],0,cls,relation,k,"a") in dep for k in keys)
-                    and all((constr_class,c["oid"],0,cls,referenced,k,"n") in dep for k in refkeys),
-                    "dependency_unresolved")
+                required_normal={(constr_class,oid,0,cls,idx,0,"n")}
+                required_normal.update((constr_class,oid,0,cls,referenced,k,"n") for k in refkeys)
+        # CHECK constraints can have no column references (whole-table
+        # ownership); expression dependencies are normal, and kept distinct.
+        owner_subobjects={k for k in owner_keys if k} or {0}
+        required_auto={(constr_class,oid,0,cls,relation,k,"a") for k in owner_subobjects}
+        actual_auto={e for e in rel_edges if e[6]=="a"}
+        actual_nonauto=rel_edges-actual_auto
+        require(actual_auto==required_auto and required_normal<=actual_nonauto
+                and (all(e[6]=="n" for e in actual_nonauto)
+                     if kind=="c" and c["raw_expression"] is not None
+                     else actual_nonauto==required_normal),"dependency_unresolved")
     routine_meta={r["oid"]:r for r in data["routine_catalog"]}
     proc=catalog["pg_proc"]
     seen_triggers={t["oid"] for t in data["triggers"]}
@@ -1251,6 +1311,7 @@ def verify_catalog_relationships(data,catalog,relations,types,names):
                 "dependency_unresolved")
         rel=names[t["relation"]]; con=t["constraint_oid"]; oid=t["oid"]
         edges=by_object.get((trg_class,oid),())
+        rel_edges=checked_relation_edges(edges)
         # Pinned builtin functions have no recorded normal dependency.
         if t["function"]>=FIRST_UNPINNED_OID:
             require((trg_class,oid,0,proc,t["function"],0,"n") in dep,"dependency_unresolved")
@@ -1263,13 +1324,17 @@ def verify_catalog_relationships(data,catalog,relations,types,names):
             if t["raw_condition"] is None:
                 expected_fn={(trg_class,oid,0,proc,t["function"],0,"n")} if t["function"]>=FIRST_UNPINNED_OID else set()
                 require({e for e in edges if e[3]==proc}==expected_fn,"dependency_unresolved")
+            trigger_columns=column_numbers(t["columns"],vector=True)
+            required_auto={(trg_class,oid,0,cls,rel,0,"a")}
+            required_normal={(trg_class,oid,0,cls,rel,col,"n") for col in trigger_columns}
+            actual_auto={e for e in rel_edges if e[6]=="a"}
+            actual_normal=rel_edges-actual_auto
             require(not t["internal"] and not t["deferrable"] and not t["deferred"]
                     and t["constraint_relation"]==t["index_oid"]==0 and not con_edges
-                    and (trg_class,oid,0,cls,rel,0,"a") in dep
-                    and all((trg_class,oid,0,cls,rel,col,"n") in dep and (rel,col) in cols
-                            for col in column_numbers(t["columns"],vector=True))
-                    and not any(e[3]==cls and e[6]=="a" and (e[2]!=0 or e[4]!=rel or e[5]!=0) for e in edges),
-                    "dependency_unresolved")
+                    and all((rel,col) in cols for col in trigger_columns)
+                    and actual_auto==required_auto and required_normal<=actual_normal
+                    and (actual_normal==required_normal if t["raw_condition"] is None
+                         else all(e[6]=="n" for e in actual_normal)),"dependency_unresolved")
             continue
         c=constraints[con]
         # Internal trigger ownership is exact (not normal or automatic).
@@ -1784,52 +1849,83 @@ def run_folder(rootfd,run_id,*,create=False):
         if isinstance(exc,PhaseFailure): cleanup.extend(exc.cleanup)
         raise_finalization(evidence_failure_code(exc),cleanup)
 
+@contextmanager
+def owned_regular_fd(path,flags,mode=0o600,*,dir_fd=None,failure_code="evidence_failed"):
+    # Own the raw descriptor from open through exactly one close. No fdopen
+    # wrapper/ownership transfer: a construction error cannot strand the FD.
+    # Preserve a primary failure and independent close uncertainty together.
+    fd=None; primary=None; cleanup=[]
+    try:
+        fd=os.open(path,flags,mode,dir_fd=dir_fd)
+        yield fd
+    except BaseException as exc:
+        primary=code_of(exc) if isinstance(exc,(Blocked,KeyboardInterrupt)) else failure_code
+        if isinstance(exc,PhaseFailure): cleanup.extend(exc.cleanup)
+    finally:
+        cleanup.extend(close_descriptors((fd,)))
+        raise_finalization(primary,cleanup)
+
+def read_bounded_fd(fd,limit):
+    # Read to EOF or limit+1 in bounded chunks. No unbounded allocation from a
+    # changing file and no assumption that one read fills a regular-file read.
+    chunks=[]; remaining_bytes=limit+1
+    while remaining_bytes:
+        chunk=os.read(fd,min(remaining_bytes,65536))
+        if not chunk: break
+        chunks.append(chunk); remaining_bytes-=len(chunk)
+    return b"".join(chunks)
+
 def private_write(fd,name,payload):
     try:
         require(name in EVIDENCE_NAMES,"evidence_failed")
         check_dir(fd,private=True)
         raw=canon(payload)
         require(len(raw)<=MAX_EVIDENCE_BYTES,"result_limit")
-        filefd=os.open(name,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW|os.O_NONBLOCK|os.O_CLOEXEC,
-                       0o600,dir_fd=fd)
-        with os.fdopen(filefd,"wb") as f:
-            st=os.fstat(f.fileno())
+        with owned_regular_fd(name,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW|os.O_NONBLOCK|os.O_CLOEXEC,
+                              dir_fd=fd) as filefd:
+            st=os.fstat(filefd)
             require(stat.S_ISREG(st.st_mode) and st.st_uid==os.geteuid() and
                     stat.S_IMODE(st.st_mode)==0o600 and st.st_nlink==1,"evidence_failed")
-            f.write(raw); f.flush(); os.fsync(f.fileno())
+            pending=memoryview(raw)
+            while pending:
+                written=os.write(filefd,pending)
+                require(0<written<=len(pending),"evidence_failed")
+                pending=pending[written:]
+            os.fsync(filefd)
+        # A successful digest requires file and directory durability and a
+        # certain close. Leave failed partial exclusive evidence on HOLD.
         os.fsync(fd)
         return hashlib.sha256(raw).hexdigest()
     except Blocked: raise
-    except BaseException: raise Blocked("evidence_failed") from None
+    except BaseException as exc: raise Blocked(evidence_failure_code(exc)) from None
 
 def private_read(fd,name):
     try:
         require(name in EVIDENCE_NAMES,"evidence_failed")
         check_dir(fd,private=True)
-        filefd=os.open(name,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK|os.O_CLOEXEC,dir_fd=fd)
-        with os.fdopen(filefd,"rb") as f:
-            st=os.fstat(f.fileno())
+        with owned_regular_fd(name,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK|os.O_CLOEXEC,dir_fd=fd) as filefd:
+            st=os.fstat(filefd)
             require(stat.S_ISREG(st.st_mode) and st.st_uid==os.geteuid()
                     and stat.S_IMODE(st.st_mode)==0o600 and st.st_nlink==1
                     and 0<st.st_size<=MAX_EVIDENCE_BYTES,"evidence_failed")
-            raw=f.read(MAX_EVIDENCE_BYTES+1)
-            after=os.fstat(f.fileno())
+            raw=read_bounded_fd(filefd,MAX_EVIDENCE_BYTES)
+            after=os.fstat(filefd)
             require(len(raw)==st.st_size and (st.st_size,st.st_mtime_ns,st.st_ctime_ns)==
                     (after.st_size,after.st_mtime_ns,after.st_ctime_ns),"evidence_failed")
         return raw
     except Blocked: raise
-    except BaseException: raise Blocked("evidence_failed") from None
+    except BaseException as exc: raise Blocked(evidence_failure_code(exc)) from None
 
 def read_private_digest(fd,name="metadata.private.json"):
     return hashlib.sha256(private_read(fd,name)).hexdigest()
 
 def source_digest():
-    fd=os.open(__file__,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK|os.O_CLOEXEC)
-    with os.fdopen(fd,"rb") as f:
-        st=os.fstat(f.fileno())
+    with owned_regular_fd(__file__,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK|os.O_CLOEXEC,
+                          failure_code="provenance_mismatch") as fd:
+        st=os.fstat(fd)
         require(stat.S_ISREG(st.st_mode) and 0<st.st_size<=1024*1024,"provenance_mismatch")
-        content=f.read(1024*1024+1)
-        after=os.fstat(f.fileno())
+        content=read_bounded_fd(fd,1024*1024)
+        after=os.fstat(fd)
         require(len(content)==st.st_size and (st.st_size,st.st_mtime_ns,st.st_ctime_ns)==
                 (after.st_size,after.st_mtime_ns,after.st_ctime_ns),"provenance_mismatch")
         return hashlib.sha256(content).hexdigest()
@@ -2087,6 +2183,8 @@ def session_work(phase,tag,password,ca,ca_sha,folderfd,identity,notify,stage,pro
                 report["value"]="backend_absent"
         except BaseException as exc:
             report["failure"]=code_of(exc)
+            if isinstance(exc,PhaseFailure): report["cleanup_failures"].extend(exc.cleanup)
+            report["value"]=report["inventory_sha256"]=None
     return report
 
 def worker(ch,phase,tag,password,ca,ca_sha,identity,stage,prov,approved_digest,approved):
@@ -2491,9 +2589,20 @@ def main(argv=None):
         print("Offline mode: no connection; catalog inventory only.")
         return 0
     rootfd=folderfd=None
-    previous={}
+    # This staged CLI owns SIGINT/SIGTERM until process exit. A caller
+    # embedding main() must not treat its receipt as CLI process evidence.
+    # Tests invoking main directly restore dispositions after assertions.
+    terminal=False
     password=None
     STOP_REQUESTED=False
+    def interrupted(_sig,_frame):
+        global STOP_REQUESTED
+        STOP_REQUESTED=True
+        if terminal:
+            # Resources were already independently finalized. Override a
+            # pending successful exit even after main returns, without
+            # printing receipt or private data inside a signal handler.
+            raise SystemExit(1)
     ok=False; primary=None; final_cleanup=[]; receipt=[]
     try:
         require(args.project_id==PROJECT and args.separate_readonly_approval
@@ -2509,18 +2618,21 @@ def main(argv=None):
             require(not any((args.confirmed_definition_safety_and_privileged_access,args.approved_structural_run,
                              args.approved_inventory_sha256,args.approved_metadata_sha256,args.approved_status_sha256,
                              args.confirmed_prior_clean_exit)),"approval_required")
+        # Fail before connection if inherited signal masking would prevent
+        # cooperative interruption. Replace ignored/custom dispositions
+        # ourselves; never restore them on the staged CLI's success path.
+        require(not {signal.SIGINT,signal.SIGTERM}&signal.pthread_sigmask(signal.SIG_BLOCK,[]),
+                "unsafe_environment")
+        for sig in (signal.SIGINT,signal.SIGTERM):
+            signal.signal(sig,interrupted)
         with preconnection_deadline(15):
             check_environment(os.environ)
             check_runtime()
             ca=check_ca(args.ca_file,args.ca_sha256)
             prov=provenance(args.reviewed_commit,args.reviewed_source_sha256,args.reviewed_runtime_image,args.ca_sha256,
                             args.reviewed_server_version,args.reviewed_server_baseline_sha256)
+        require(not STOP_REQUESTED,"operator_interrupted")
         require(sys.stdin.isatty() and sys.stderr.isatty(),"credentials_unavailable")
-        def interrupted(_sig,_frame):
-            global STOP_REQUESTED
-            STOP_REQUESTED=True
-        for sig in (signal.SIGINT,signal.SIGTERM):
-            previous[sig]=signal.signal(sig,interrupted)
         rootfd=bounded_open(args.evidence_root)
         if args.stage=="definition":
             fd=bounded_open(rootfd,args.approved_structural_run)
@@ -2558,9 +2670,11 @@ def main(argv=None):
     finally:
         password=None
         final_cleanup.extend(close_descriptors((folderfd,rootfd)))
-        for sig,handler in previous.items():
-            try: signal.signal(sig,handler)
-            except BaseException: final_cleanup.append("cleanup_uncertain")
+    # The cooperative handlers stay installed through actual CLI exit. Do
+    # not hand control back to an inherited ignored/custom disposition.
+    # Before this transition a signal sets STOP_REQUESTED; after it a
+    # signal forces nonzero exit, including the return-to-SystemExit window.
+    terminal=True
     # No positive console receipt or exit until all finalization completes.
     # A persisted status from before a late interrupt is invalid without
     # the terminal receipt AND actual exit 0. Do not rewrite private evidence.
@@ -2578,7 +2692,8 @@ def main(argv=None):
         print("Metadata collected; HOLD for independent review.",flush=True)
         require(not STOP_REQUESTED,"operator_interrupted")
     except BaseException as exc:
-        print("HOLD:",code_of(exc),file=sys.stderr,flush=True)
+        print("HOLD:","operator_interrupted" if STOP_REQUESTED else code_of(exc),
+              file=sys.stderr,flush=True)
         return 1
     return 0
 

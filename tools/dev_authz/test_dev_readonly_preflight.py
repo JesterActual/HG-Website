@@ -172,9 +172,26 @@ def fixture():
         d["routine_catalog"].append(record("routine_catalog",oid=oid,schema="pg_catalog",name=name,
             namespace=11,owner=10,language="internal",language_oid=12,kind="f",return_oid=ret,args=args,
             nargs=1,strict=strict,internal_source=name,parallel="s",volatility="i",cost="1",rows="0"))
-    for oid,name,kind in ((2278,"void","p"),(2281,"internal","p"),(26,"oid","b")):
+    # Independently spelled out PostgreSQL 16 datatype/I/O fixture facts.
+    for oid,name,kind,category,length,byval,inp,out,recv,send in (
+            (2278,"void","p","P","4",True,2298,2299,3120,3121),
+            (2281,"internal","p","P","8",True,2304,2305,0,0),
+            (26,"oid","b","N","4",True,1798,1799,2418,2419),
+            (17,"bytea","b","U","-1",False,1244,31,2412,2413)):
         d["types"].append(record("types",oid=oid,schema="pg_catalog",name=name,kind=kind,
+            category=category,length=length,byval=byval,input=inp,output=out,receive=recv,send=send,
             namespace=11,owner=10,defined=True))
+    for rid,name,arg,ret,strict in (
+            (2298,"void_in",2275,2278,True),(2299,"void_out",2278,2275,True),
+            (3120,"void_recv",2281,2278,True),(3121,"void_send",2278,17,True),
+            (2304,"internal_in",2275,2281,False),(2305,"internal_out",2281,2275,True),
+            (1798,"oidin",2275,26,True),(1799,"oidout",26,2275,True),
+            (2418,"oidrecv",2281,26,True),(2419,"oidsend",26,17,True),
+            (1244,"byteain",2275,17,True),(31,"byteaout",17,2275,True),
+            (2412,"bytearecv",2281,17,True),(2413,"byteasend",17,17,True)):
+        d["routine_catalog"].append(record("routine_catalog",oid=rid,schema="pg_catalog",name=name,
+            namespace=11,owner=10,language="internal",language_oid=12,kind="f",return_oid=ret,args=str(arg),
+            nargs=1,strict=strict,internal_source=name,parallel="s",volatility="i",cost="1",rows="0"))
     d["extensions"]=[record("extensions",oid=16389,name="plpgsql",version="1.0",schema="pg_catalog",owner=1,namespace=11)]
     d["casts"]=[record("casts",oid=125,source=20,target=25,method="i")]
     d["catalog_ids"]=[record("catalog_ids",name=n,oid=i) for n,i in sorted(p.CATALOG_OIDS.items())]
@@ -884,6 +901,7 @@ class Step101Tests(unittest.TestCase):
         edge=next(x for x in d["dependencies"] if x["object"]==300)
         d["dependencies"].remove(edge)
         d["constraints"].append(record("constraints",oid=912,relation=100,kind="p",columns="{1}",index_oid=300))
+        add_dep(d,"pg_constraint",912,"pg_class",100,"a",1)
         d["dependencies"].append(record("dependencies",**{"class":c["pg_class"],"object":300,
             "refclass":c["pg_constraint"],"refobject":912,"kind":"i"}))
         p.review_contract(recount(d))
@@ -1192,6 +1210,7 @@ class Step103Tests(unittest.TestCase):
         d["constraints"].append(record("constraints",oid=919,kind="u",relation=100,columns="{1}",
             index_oid=300,deferrable=True,deferred=True))
         add_dep(d,"pg_class",300,"pg_constraint",919,"i")
+        add_dep(d,"pg_constraint",919,"pg_class",100,"a",1)
         add_builtin_trigger(d,1250,"unique_key_recheck")
         d["triggers"].append(record("triggers",oid=920,relation=p.TABLES[0],function=1250,type=21,
             constraint_oid=919,index_oid=300,internal=True,deferrable=True,deferred=True,columns="",args="",enabled="O"))
@@ -1271,14 +1290,297 @@ class Step103Tests(unittest.TestCase):
                     with contextlib.redirect_stdout(out),contextlib.redirect_stderr(err),                             patch.object(p.sys.stdin,"isatty",return_value=True),patch.object(err,"isatty",return_value=True),                             patch.object(p,"check_environment"),patch.object(p,"check_runtime"),                             patch.object(p,"check_ca",return_value="/synthetic"),patch.object(p,"provenance",return_value=PROV),                             patch.object(p,"bounded_open",side_effect=[123,124]),patch.object(p.getpass,"getpass",return_value=PW),                             patch.object(p,"execute_collection",side_effect=execute),patch.object(p.os,"close",side_effect=close),                             patch.object(p,"connect",side_effect=AssertionError):
                         rc=p.main(args)
                     self.assertEqual(closed,[124,123])
-                    self.assertEqual(handlers,{s:signal.getsignal(s) for s in handlers})
+                    # The staged CLI now retains its fail-closed signal
+                    # handler through actual exit, not inherited restoration.
+                    self.assertEqual(handlers[signal.SIGALRM],signal.getsignal(signal.SIGALRM))
+                    self.assertTrue(callable(signal.getsignal(signal.SIGTERM)))
                     self.assertEqual(rc,1 if sig or fail else 0)
                     self.assertEqual("Private status receipt SHA-256:" in out.getvalue(),rc==0)
                     self.assertEqual("Metadata collected;" in out.getvalue(),rc==0)
                     if sig: self.assertIn("operator_interrupted",err.getvalue())
                     if fail: self.assertIn("cleanup_uncertain",err.getvalue())
                     self.assertNotIn(PW,out.getvalue()+err.getvalue())
-                finally: p.STOP_REQUESTED=False
+                finally:
+                    for signo,handler in handlers.items(): signal.signal(signo,handler)
+                    p.STOP_REQUESTED=False
+
+
+class Step105Tests(unittest.TestCase):
+    code=Tests.code
+    assert_definition_denied=Step101Tests.assert_definition_denied
+
+    def test_105_declaration_types_and_binary_io_positive(self):
+        d=fixture()
+        ids=set(p.review_contract(d)["dependencies"]["reachable_types"])
+        self.assertTrue({17,26,2278,2281}<=ids)
+        self.assertEqual(p.approve_definition(d,p.inventory_digest(d),True),p.inventory_digest(d))
+
+    def test_105_declaration_type_every_projected_field(self):
+        for oid in (2278,2281,26,17):
+            for key,value in (("length","999"),("byval",None),("category","Z"),("kind","e"),
+                    ("name","incorrect"),("owner",1),("schema","public"),("namespace",2200),
+                    ("defined",False),("input",2302),("output",2303),("receive",2302),
+                    ("send",2303),("collation",100),("base",20),("element",20),("relation",100),
+                    ("typmodin",1798),("typmodout",1799),("raw_default","unexpected"),("default","x")):
+                with self.subTest(oid=oid,key=key):
+                    d=fixture(); row=next(t for t in d["types"] if t["oid"]==oid)
+                    # Valid boolean value with opposite layout; exercise the
+                    # actual catalog contract rather than field decoder.
+                    row[key]=not row[key] if key=="byval" else value
+                    self.assert_definition_denied(d,"rpc_mismatch")
+            d=fixture(); d["types"]=[x for x in d["types"] if x["oid"]!=oid]
+            self.assert_definition_denied(d,"rpc_mismatch")
+
+    def test_105_every_declaration_io_routine_exact(self):
+        for rid in (2298,2299,3120,3121,2304,2305,1798,1799,2418,2419,1244,31,2412,2413):
+            d=fixture(); d["routine_catalog"]=[r for r in d["routine_catalog"] if r["oid"]!=rid]
+            self.assert_definition_denied(d,"rpc_mismatch")
+            for key,value in (("internal_source","other"),("return_oid",20),("args","20"),
+                    ("strict",None),("volatility","v"),("parallel","u"),("has_binary",True),
+                    ("definer",True),("owner",1),("nargs",2)):
+                with self.subTest(rid=rid,key=key):
+                    d=fixture(); r=next(x for x in d["routine_catalog"] if x["oid"]==rid)
+                    r[key]=not r[key] if key=="strict" else value
+                    self.assert_definition_denied(d,"rpc_mismatch")
+
+    def owned_index(self,kind="u",columns="1 2",keys=1):
+        d=fixture()
+        d["dependencies"]=[e for e in d["dependencies"] if e["object"]!=300]
+        vector=columns.split()
+        d["index_catalog"][0].update(columns=columns,keys=keys,attributes=len(vector),unique=kind!="x")
+        d["indexes"][0].update(columns=columns,unique=kind!="x",raw_expression="opaque" if "0" in vector else None)
+        d["constraints"].append(record("constraints",oid=919,kind=kind,relation=100,
+            columns="{"+",".join(vector[:keys])+"}",index_oid=300))
+        add_dep(d,"pg_class",300,"pg_constraint",919,"i")
+        for c in {int(x) for x in vector if x!="0"} or {0}:
+            add_dep(d,"pg_constraint",919,"pg_class",100,"a",c)
+        return recount(d)
+
+    def test_105_pk_unique_include_complete_ownership(self):
+        for kind in ("p","u"):
+            d=self.owned_index(kind)
+            p.review_contract(d)
+            for edge in [e for e in d["dependencies"] if e["object"]==919]:
+                changed=deepcopy(d); changed["dependencies"].remove(edge)
+                self.assert_definition_denied(changed,"dependency_unresolved")
+            for refsub in (1,2,999):
+                changed=deepcopy(d); add_dep(changed,"pg_class",300,"pg_class",100,"a",refsub)
+                self.assert_definition_denied(changed,"dependency_unresolved")
+            changed=deepcopy(d); add_dep(changed,"pg_constraint",919,"pg_class",100,"a",999)
+            self.assert_definition_denied(changed,"dependency_unresolved")
+
+    def test_105_exclusion_expression_include_and_predicate(self):
+        d=self.owned_index("x","0 1 2",2)
+        # In one catalog ownership-dependency batch a positive column
+        # address supersedes the whole-relation address. The expression
+        # and predicate can add separate direct index dependency edges.
+        d["indexes"][0]["raw_predicate"]="opaque"
+        add_dep(d,"pg_class",300,"pg_class",100,"a",1)
+        p.review_contract(recount(d))
+        changed=deepcopy(d); changed["dependencies"].remove(next(e for e in changed["dependencies"] if
+            e["object"]==919 and e["refsub"]==2))
+        self.assert_definition_denied(changed,"dependency_unresolved")
+        changed=deepcopy(d); add_dep(changed,"pg_constraint",919,"pg_class",100,"a",0)
+        self.assert_definition_denied(changed,"dependency_unresolved")
+        entire=self.owned_index("x","0",1)
+        p.review_contract(entire)
+        entire["dependencies"].remove(next(e for e in entire["dependencies"] if e["object"]==919))
+        self.assert_definition_denied(entire,"dependency_unresolved")
+        for key,val in (("sub",1),("refsub",999),("kind","i"),("refobject",101)):
+            changed=deepcopy(d); changed["dependencies"][-1][key]=val
+            self.assert_definition_denied(changed,"dependency_unresolved")
+
+    def test_105_plain_index_extra_vs_expression_predicate_edges(self):
+        for extra in (0,2,999):
+            d=fixture(); add_dep(d,"pg_class",300,"pg_class",100,"a",extra)
+            self.assert_definition_denied(d,"dependency_unresolved")
+        for field in ("raw_predicate","raw_expression"):
+            d=fixture(); d["indexes"][0][field]="opaque"
+            if field=="raw_expression":
+                d["indexes"][0]["columns"]="1 0"; d["index_catalog"][0].update(columns="1 0",keys=2,attributes=2)
+            add_dep(d,"pg_class",300,"pg_class",100,"a",2)
+            p.review_contract(recount(d))
+            d["dependencies"][-1]["refsub"]=999
+            self.assert_definition_denied(d,"dependency_unresolved")
+
+    def test_105_check_constraint_ownership_and_expression(self):
+        for columns in (None,"{1}"):
+            d=fixture()
+            d["constraints"].append(record("constraints",oid=919,kind="c",relation=100,
+                columns=columns,raw_expression="opaque"))
+            add_dep(d,"pg_constraint",919,"pg_class",100,"a",1 if columns else 0)
+            if columns: add_dep(d,"pg_constraint",919,"pg_class",100,"n",1)
+            p.review_contract(recount(d))
+            add_dep(d,"pg_constraint",919,"pg_class",100,"n",999)
+            self.assert_definition_denied(d,"dependency_unresolved")
+
+    def trigger_fixture(self):
+        d=fixture()
+        r=record("routines",oid=16400,schema="public",name="ordinary_fixture",owner=1,kind="f",
+            language="sql",language_oid=14,namespace=2200,args="",return_oid=2279,raw_source="opaque",
+            volatility="v",parallel="u",cost="100",rows="0")
+        d["routines"].append(r); d["routine_catalog"].append(record("routine_catalog",**r))
+        d["triggers"].append(record("triggers",oid=921,relation=p.TABLES[0],function=16400,type=17,
+            columns="1",args="",enabled="O"))
+        add_dep(d,"pg_trigger",921,"pg_proc",16400,"n")
+        add_dep(d,"pg_trigger",921,"pg_class",100,"a")
+        add_dep(d,"pg_trigger",921,"pg_class",100,"n",1)
+        return recount(d)
+
+    def test_105_trigger_no_when_vs_when_valid_subobjects(self):
+        d=self.trigger_fixture(); p.review_contract(d)
+        for rel,col in ((100,2),(100,999),(101,0),(100,0)):
+            changed=deepcopy(d); add_dep(changed,"pg_trigger",921,"pg_class",rel,"n",col)
+            self.assert_definition_denied(changed,"dependency_unresolved")
+        d["triggers"][0]["raw_condition"]="opaque"
+        add_dep(d,"pg_trigger",921,"pg_class",100,"n",2)
+        add_dep(d,"pg_trigger",921,"pg_class",100,"n",0)
+        p.review_contract(recount(d))
+        for key,value in (("refsub",999),("sub",1),("kind","i"),("refobject",99999)):
+            changed=deepcopy(d); changed["dependencies"][-1][key]=value
+            self.assert_definition_denied(changed,"dependency_unresolved")
+
+    def test_105_fk_relation_subobjects_exact(self):
+        for refsub,kind in ((999,"a"),(999,"n"),(2,"a"),(0,"a")):
+            d=add_fk(fixture()); add_dep(d,"pg_constraint",910,"pg_class",100 if kind=="n" else 101,kind,refsub)
+            self.assert_definition_denied(d,"dependency_unresolved")
+
+    def test_105_private_io_fault_always_closes_once(self):
+        for operation in ("read","write"):
+            for close_failure in (False,True):
+                with self.subTest(operation=operation,close_failure=close_failure),private_folder() as (parent,_,_):
+                    if operation=="read": p.private_write(parent,"metadata.private.json",{"fixture":True})
+                    real_open=os.open; real_close=os.close; created=[]; closed=[]
+                    def track_open(*a,**kw):
+                        fd=real_open(*a,**kw); created.append(fd); return fd
+                    def track_close(fd):
+                        closed.append(fd); real_close(fd)
+                        if close_failure: raise OSError(PW)
+                    fn=p.private_read if operation=="read" else p.private_write
+                    args=(parent,"metadata.private.json") if operation=="read" else (parent,"status.json",{"fixture":True})
+                    with patch.object(p.os,"open",side_effect=track_open),patch.object(p.os,"close",side_effect=track_close),                             patch.object(p.os,operation,side_effect=OSError(PW)):
+                        with self.assertRaises(p.Blocked) as cm: fn(*args)
+                    self.assertEqual(cm.exception.code,"evidence_failed")
+                    self.assertEqual(getattr(cm.exception,"cleanup",()),("cleanup_uncertain",) if close_failure else ())
+                    self.assertEqual(created,closed); self.assertEqual(len(created),1)
+                    with self.assertRaises(OSError): os.fstat(created[0])
+                    self.assertNotIn(PW,str(cm.exception))
+
+    def test_105_private_no_wrapper_partial_io_and_close_uncertainty(self):
+        with private_folder() as (fd,_,_):
+            real_write=os.write; real_read=os.read
+            # A wrapper can no longer be invoked. Short raw operations still
+            # must produce and independently read the exact same digest.
+            with patch.object(p.os,"fdopen",side_effect=AssertionError),                     patch.object(p.os,"write",side_effect=lambda f,b:real_write(f,b[:min(3,len(b))])),                     patch.object(p.os,"read",side_effect=lambda f,n:real_read(f,min(n,2))):
+                digest=p.private_write(fd,"metadata.private.json",{"fixture":"short I/O"})
+                self.assertEqual(digest,p.read_private_digest(fd))
+            real_close=os.close
+            def fail_close(f):
+                real_close(f); raise OSError(PW)
+            for fn,args in ((p.private_read,(fd,"metadata.private.json")),
+                            (p.private_write,(fd,"status.json",{"fixture":True}))):
+                with patch.object(p.os,"close",side_effect=fail_close) as close:
+                    with self.assertRaises(p.PhaseFailure) as cm: fn(*args)
+                self.assertEqual((cm.exception.code,cm.exception.cleanup),("cleanup_uncertain",("cleanup_uncertain",)))
+                close.assert_called_once()
+
+    def test_105_primary_and_cleanup_preserved_through_both_workers(self):
+        exc=p.PhaseFailure("evidence_failed",("cleanup_uncertain",))
+        c=Fake()
+        with patch.object(p,"private_write",side_effect=exc):
+            r=p.session_work("collect",TAG,PW,"/ca",FP,-1,None,lambda _:None,"structural",PROV,connector=lambda *a:c)
+        self.assertEqual((r["failure"],r["cleanup_failures"]),("evidence_failed",["cleanup_uncertain"]))
+        self.assertTrue(r["rollback_ack_idle"] and r["closed"]); self.assertIsNone(r["value"])
+        with patch.object(p,"receive_folder",return_value=123),patch.object(p,"private_write",side_effect=exc),                 patch.object(p.os,"close") as close,patch.object(p,"send") as send:
+            p.evidence_worker(Mock(),"status",{})
+        close.assert_called_once_with(123)
+        self.assertEqual(send.call_args.args[1],{"kind":"failure","code":"evidence_failed","cleanup":["cleanup_uncertain"]})
+
+    def cli_args(self):
+        return ["--stage","structural","--project-id",p.PROJECT,"--separate-readonly-approval",
+              "--confirmed-trusted-runtime-and-egress","--confirmed-quiet-window","--confirmed-local-private-storage",
+              "--confirmed-structural-server-catalog-safety"]
+
+    @contextlib.contextmanager
+    def cli_fixture(self,out,err,close=None):
+        def execute(*a,receipt_sink,**kw):
+            receipt_sink(FP); return True
+        handlers={s:signal.getsignal(s) for s in (signal.SIGINT,signal.SIGTERM,signal.SIGALRM)}
+        try:
+            with contextlib.ExitStack() as stack:
+                stack.enter_context(contextlib.redirect_stdout(out)); stack.enter_context(contextlib.redirect_stderr(err))
+                for obj,key,opts in (
+                    (p.sys.stdin,"isatty",{"return_value":True}),(err,"isatty",{"return_value":True}),
+                    (p,"check_environment",{}),(p,"check_runtime",{}),(p,"check_ca",{"return_value":"/synthetic"}),
+                    (p,"provenance",{"return_value":PROV}),(p,"bounded_open",{"side_effect":[123,124]}),
+                    (p.getpass,"getpass",{"return_value":PW}),(p,"execute_collection",{"side_effect":execute}),
+                    (p.os,"close",{"side_effect":close}),(p,"connect",{"side_effect":AssertionError})):
+                    stack.enter_context(patch.object(obj,key,**opts))
+                yield
+        finally:
+            for sig,handler in handlers.items(): signal.signal(sig,handler)
+            p.STOP_REQUESTED=False
+
+    def test_105_inherited_ignored_or_custom_never_restored_until_exit(self):
+        for sig in (signal.SIGINT,signal.SIGTERM):
+            for inherited in (signal.SIG_IGN,lambda *_:None):
+                with self.subTest(sig=sig,inherited=inherited):
+                    original=signal.signal(sig,inherited)
+                    try:
+                        out=io.StringIO(); err=io.StringIO(); closes=[]
+                        with self.cli_fixture(out,err,closes.append):
+                            self.assertEqual(p.main(self.cli_args()),0)
+                            self.assertEqual(closes,[124,123])
+                            self.assertIsNot(signal.getsignal(sig),inherited)
+                            # Reproduce the main-return / SystemExit handoff:
+                            # an interrupt must supersede the pending rc 0.
+                            with self.assertRaises(SystemExit) as cm: signal.raise_signal(sig)
+                            self.assertEqual(cm.exception.code,1)
+                            self.assertTrue(p.STOP_REQUESTED)
+                    finally: signal.signal(sig,original)
+
+    def test_105_terminal_receipt_or_completion_interruption(self):
+        for sig in (signal.SIGINT,signal.SIGTERM):
+            for marker in ("Private status receipt SHA-256:","Metadata collected;"):
+                class InterruptOutput(io.StringIO):
+                    def write(self,chunk):
+                        n=super().write(chunk)
+                        if marker in chunk: signal.raise_signal(sig)
+                        return n
+                out=InterruptOutput(); err=io.StringIO(); closed=[]
+                with self.cli_fixture(out,err,closed.append):
+                    self.assertEqual(p.main(self.cli_args()),1)
+                self.assertEqual(closed,[124,123])
+                self.assertIn("operator_interrupted",err.getvalue())
+                self.assertNotIn(PW,out.getvalue()+err.getvalue())
+
+    def test_105_interrupt_during_preconnection_handler_handoff(self):
+        for sig in (signal.SIGINT,signal.SIGTERM):
+            out=io.StringIO(); err=io.StringIO(); closed=[]
+            real=signal.signal; installed=[]; fired=[]
+            def tracked(signo,handler):
+                prev=real(signo,handler)
+                if signo==sig:
+                    installed.append(handler)
+                    # Initial install, temporary deadline handler, restore
+                    # our cooperative handler (never inherited disposition).
+                    if len(installed)==3: fired.append(signo); signal.raise_signal(signo)
+                return prev
+            with self.cli_fixture(out,err,closed.append),patch.object(p.signal,"signal",side_effect=tracked):
+                self.assertEqual(p.main(self.cli_args()),1)
+                p.execute_collection.assert_not_called()
+            self.assertEqual(fired,[sig]); self.assertFalse(closed)
+            self.assertIn("operator_interrupted",err.getvalue())
+
+    def test_105_inherited_signal_mask_refuses_before_runtime(self):
+        old=signal.pthread_sigmask(signal.SIG_BLOCK,[signal.SIGTERM])
+        try:
+            out=io.StringIO()
+            with contextlib.redirect_stderr(out),patch.object(p,"check_runtime",side_effect=AssertionError) as check:
+                self.assertEqual(p.main(self.cli_args()),1)
+            check.assert_not_called()
+            self.assertIn("unsafe_environment",out.getvalue())
+        finally: signal.pthread_sigmask(signal.SIG_SETMASK,old)
 
 
 def stub_worker(ch,phase,tag,password,ca,sha,*args):
