@@ -1622,6 +1622,88 @@ def stub_evidence_hang(ch,operation,args):
         time.sleep(30)
     finally: os.close(fd); ch.close()
 
+class Step107Tests(unittest.TestCase):
+    code=Tests.code
+
+    def check_fixture(self,columns="{1,2}",raw_expression="opaque"):
+        d=fixture()
+        d["constraints"].append(record("constraints",oid=919,kind="c",relation=100,
+            columns=columns,raw_expression=raw_expression,validated=True))
+        keys=[] if columns is None or columns=="{}" else [int(k) for k in columns[1:-1].split(",")]
+        for k in set(keys) or {0}:
+            add_dep(d,"pg_constraint",919,"pg_class",100,"a",k)
+        for k in set(keys):
+            add_dep(d,"pg_constraint",919,"pg_class",100,"n",k)
+        return recount(d)
+
+    def assert_blocked_both_stages(self,d):
+        # Even with a matching approved digest, the simulated connection
+        # must not receive the definition query when its catalog is invalid.
+        d=recount(d)
+        for stage in ("structural","definition"):
+            with self.subTest(stage=stage):
+                c=Fake(data=d); p.start_readonly(c)
+                self.code("dependency_unresolved",p.collect_catalogs,c,stage=stage,
+                          approved_digest=p.inventory_digest(d),approved=True)
+                self.assertNotIn(p.DEFINITION_QUERIES["rpc_definition"].sql,[q for q,_ in c.calls])
+
+    def test_107_valid_check_positive_and_constant(self):
+        for columns in ("{1}","{1,2}","{2,1}",None):
+            with self.subTest(columns=columns):
+                d=self.check_fixture(columns)
+                c=Fake(data=d); p.start_readonly(c)
+                result=p.collect_catalogs(c,stage="definition",approved_digest=p.inventory_digest(d),approved=True)
+                self.assertIsNotNone(result["definition"])
+                self.assertEqual([q for q,_ in c.calls].count(p.DEFINITION_QUERIES["rpc_definition"].sql),1)
+
+    def test_107_missing_or_empty_expression(self):
+        for columns in ("{1}",None):
+            for expr in (None,"","   "):
+                with self.subTest(columns=columns,expr=expr):
+                    self.assert_blocked_both_stages(self.check_fixture(columns,expr))
+
+    def test_107_missing_required_normal_dependency(self):
+        for missing in ({1},{2},{1,2}):
+            with self.subTest(missing=missing):
+                d=self.check_fixture()
+                d["dependencies"]=[e for e in d["dependencies"] if not
+                    (e["class"]==p.CATALOG_OIDS["pg_constraint"] and e["object"]==919
+                     and e["kind"]=="n" and e["refsub"] in missing)]
+                self.assert_blocked_both_stages(d)
+
+    def test_107_extra_or_substituted_normal_dependency(self):
+        for columns,relation,refsub in (("{1}",100,2),("{1}",100,0),(None,100,1),
+                                         ("{1}",100,999)):
+            with self.subTest(columns=columns,relation=relation,refsub=refsub):
+                d=self.check_fixture(columns)
+                add_dep(d,"pg_constraint",919,"pg_class",relation,"n",refsub)
+                self.assert_blocked_both_stages(d)
+        # An otherwise valid normal edge to another independently inventoried
+        # relation does not substitute for the mandatory owning-table column.
+        d=self.check_fixture("{1}")
+        d["dependencies"][-1]["refobject"]=101
+        d["dependencies"][-1]["refsub"]=0
+        self.assert_blocked_both_stages(d)
+
+    def test_107_noncanonical_check_columns(self):
+        for columns in ("{1,1}","{}"):
+            with self.subTest(columns=columns):
+                self.assert_blocked_both_stages(self.check_fixture(columns))
+
+    def test_107_valid_whole_relation_expression_dependencies(self):
+        # A Const referencing a relation (e.g. a regclass OID) is different
+        # from a Var; permit the normal whole-relation reference without
+        # fabricating conkey or treating it as a required column edge.
+        for columns,relation in ((None,100),(None,101),("{1}",101)):
+            with self.subTest(columns=columns,relation=relation):
+                d=self.check_fixture(columns)
+                add_dep(d,"pg_constraint",919,"pg_class",relation,"n",0)
+                d=recount(d)
+                c=Fake(data=d); p.start_readonly(c)
+                result=p.collect_catalogs(c,stage="definition",approved_digest=p.inventory_digest(d),approved=True)
+                self.assertIsNotNone(result["definition"])
+
+
 class WorkerTests(unittest.TestCase):
     def test_ipc_success_and_identity(self):
         with private_folder() as (fd,_,_):

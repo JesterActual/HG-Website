@@ -1290,6 +1290,17 @@ def verify_catalog_relationships(data,catalog,relations,types,names):
             else:
                 required_normal={(constr_class,oid,0,cls,idx,0,"n")}
                 required_normal.update((constr_class,oid,0,cls,referenced,k,"n") for k in refkeys)
+        # PostgreSQL 16 StoreRelCheck derives conkey from distinct Vars in
+        # the stored CHECK expression. CreateConstraintEntry registers the
+        # automatic ownership and the expression's normal dependencies in
+        # separate batches; normal dependencies on every declared positive
+        # attnum must therefore exist even when the auto edges are present.
+        # Require the expression itself without executing or deparsing it.
+        if kind=="c":
+            require(isinstance(c["raw_expression"],str) and bool(c["raw_expression"].strip())
+                    and len(keys)==len(set(keys)) and (bool(keys) or c["columns"] is None),
+                    "dependency_unresolved")
+            required_normal={(constr_class,oid,0,cls,relation,k,"n") for k in keys}
         # CHECK constraints can have no column references (whole-table
         # ownership); expression dependencies are normal, and kept distinct.
         owner_subobjects={k for k in owner_keys if k} or {0}
@@ -1298,8 +1309,18 @@ def verify_catalog_relationships(data,catalog,relations,types,names):
         actual_nonauto=rel_edges-actual_auto
         require(actual_auto==required_auto and required_normal<=actual_nonauto
                 and (all(e[6]=="n" for e in actual_nonauto)
-                     if kind=="c" and c["raw_expression"] is not None
-                     else actual_nonauto==required_normal),"dependency_unresolved")
+                     if kind=="c" else actual_nonauto==required_normal),"dependency_unresolved")
+        if kind=="c":
+            # Exact owning-table positive subobjects for the supported
+            # ordinary-column CHECK scope. Additional positive subobjects
+            # (e.g. an unreviewed composite FieldSelect) fail closed instead
+            # of claiming the opaque expression proves them. In a single
+            # normal dependency batch a whole-table address is deduplicated
+            # when positive column addresses exist. A no-column expression
+            # may still reference the whole relation, e.g. a regclass Const.
+            # Other valid relation refs remain in the unresolved ledger.
+            own_normal={e for e in actual_nonauto if e[4]==relation and (keys or e[5]>0)}
+            require(own_normal==required_normal,"dependency_unresolved")
     routine_meta={r["oid"]:r for r in data["routine_catalog"]}
     proc=catalog["pg_proc"]
     seen_triggers={t["oid"] for t in data["triggers"]}
