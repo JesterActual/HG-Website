@@ -6,7 +6,7 @@ on:
       - "tools/dev_authz/**"
       - ".github/workflows/dev-authz-rollback-runner.yml"
   push:
-    branches: [dev]
+    branches: [dev, test/step-50d95-dev-readonly-preflight]
     paths:
       - "tools/dev_authz/**"
       - ".github/workflows/dev-authz-rollback-runner.yml"
@@ -30,6 +30,8 @@ jobs:
           tools/dev_authz/local_postgres_probe.py
           tools/dev_authz/verify_local_builder.py
           tools/dev_authz/test_verify_local_builder.py
+          tools/dev_authz/dev_readonly_preflight.py
+          tools/dev_authz/test_dev_readonly_preflight.py
       - name: Validate local builder metadata parser (text fixtures only)
         working-directory: tools/dev_authz
         run: python3 -m unittest -v test_verify_local_builder.py
@@ -38,3 +40,6 @@ jobs:
         env:
           HG_DEV_ROLLBACK_DSN: ""
         run: python3 -m unittest -v test_dev_authz_rollback_runner.py
+      - name: Run offline read-only collector fixtures (no database access)
+        working-directory: tools/dev_authz
+        run: env -u HG_DEV_ROLLBACK_DSN -u HG_DEV_PREFLIGHT_DSN python3 -m unittest -v test_dev_readonly_preflight.py
