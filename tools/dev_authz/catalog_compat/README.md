@@ -1,12 +1,16 @@
-# Step 50d.109 — isolated PostgreSQL 16 catalog compatibility preparation
+# Step 50d.112 — candidate corrections to the Step 50d.109 local catalog compatibility harness
 
 **HOLD for exact-head technical/security review and separate approval to execute.**
-This branch descends from reviewed PR #59 commit
-`b8306310571ceb8f98f7819030ddd8bd11a097f2`; the reviewed collector, its
-query registry, rollback runner, original local probe, runtime Dockerfile,
-wheel lock, and all pre-existing repository files remain byte-identical.
-PR #52's separate reviewed authorization SQL is not copied into the build,
-container, or fixture.
+This candidate branch descends from the original local harness commit
+`65c88448c618a4e24922502ea1aad8886d93da64`, based on reviewed PR #59
+commit `b8306310571ceb8f98f7819030ddd8bd11a097f2`. Those original refs
+and source remain unchanged. The candidate collector has narrowly scoped
+Step 50d.112 query/validation corrections and new source/query hashes;
+it is not the original reviewed collector and must be reviewed separately.
+The rollback runner, original local probe, runtime Dockerfile, wheel lock
+and synthetic fixture remain byte-identical. PR #52's separate reviewed
+authorization SQL is not copied into the build, container, or fixture.
+See [Step 50d.111 evidence and diagnosis](STEP_50D111_EVIDENCE.md).
 
 ## Test contract and limits
 
@@ -23,7 +27,7 @@ container, or fixture.
   key only after rollback; uncertain transaction state stops the probe.
   The per-query diagnostics are **not** treated as a coherent inventory.
 - Only if all 46 query/shape diagnostics pass does a coherent new
-  repeatable-read snapshot use the unchanged collector's full structural
+  repeatable-read snapshot use the candidate collector's full structural
   contract. This can discover genuine catalog/privilege or deparser gating
   incompatibilities; failures are HOLD, not permission to loosen a guard.
 - The fixture contains empty tables with only the required catalog names,
@@ -42,7 +46,7 @@ container, or fixture.
   fresh transaction, the original `approve_definition` guard, and matching
   definition OID/ACL/owner/config/fingerprint/body. Only the reviewed single
   definition query is permitted. No dummy invocation or authorization SQL.
-- The immutable collector is loaded by file hash from an isolated Python
+- The exact candidate collector is loaded by file hash from an isolated Python
   runtime and the query-set digest verified. The DEV connector, TLS target
   validation, CLI, and evidence paths are never called or overridden. The
   local-only adapter uses a literal Unix socket path, fixed postgres login
@@ -96,7 +100,7 @@ pass is not attestation of Supabase configuration, role policy,
 production side effects, image integrity on an untrusted host or DEV
 authorization readiness.
 
-## Future invocation (not approved in Step 50d.109)
+## Future invocation (not approved in Step 50d.112)
 
 After a separate exact-head review and user execution approval, run only
 the launcher from the clean local checkout using Bash. Replace
@@ -126,6 +130,9 @@ harness. PostgreSQL-specific DDL, real catalog layouts, runtime image
 accessibility and Docker isolation/cleanup are deliberately unverified
 until the separate approved local test.
 
-Local results recorded with review commit: 14 new mocked tests plus the
-existing 257 offline regressions, with no integration execution. CI for
-this branch runs only syntax checks and offline fixtures. No merge.
+Local results for Step 50d.112: 23 mocked compatibility tests (14 original,
+nine targeted) plus the existing 257 offline regressions. No integration
+execution. CI for this branch runs only syntax checks and offline fixtures.
+No merge. The new SQLSTATE/validation categories and acknowledged
+rollback status help pinpoint a failed query without disclosing its
+statement or catalog contents.

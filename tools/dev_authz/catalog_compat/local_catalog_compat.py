@@ -10,8 +10,8 @@ import stat
 import sys
 import uuid
 
-COLLECTOR_SHA = "efcb46719395af1e0ae690396404bb6a7e970aedfdbbdbad43d79cc24693e816"
-QUERY_SHA = "364251fbe0aede97a80d839640c2bc049b1211b8de70e36f1693dd6352886ceb"
+COLLECTOR_SHA = "ae048b584ca77580f7e2fbcda269541d248643fa4650b89126d21c9b6be3b1f2"
+QUERY_SHA = "10934a9b8599f3d0aa270087393c33079178c373aa7dd31aa0de74aabdaf77b3"
 SOCKET = "/probe-socket"
 SERVER_VERSION = 160016
 DUMMY_BODY = "BEGIN RAISE EXCEPTION 'HG_LOCAL_COMPATIBILITY_DUMMY_NEVER_CALL'; END;"
@@ -96,10 +96,20 @@ def location(exc):
     line = 0
     tb = exc.__traceback__
     while tb is not None:
-        if Path(tb.tb_frame.f_code.co_filename).name == "dev_readonly_preflight.py" and tb.tb_frame.f_code.co_name != "require":
+        if Path(tb.tb_frame.f_code.co_filename).name == "dev_readonly_preflight.py" and tb.tb_frame.f_code.co_name not in {"require", "require_result"}:
             line = tb.tb_lineno
         tb = tb.tb_next
     return line
+
+
+def diagnostic_detail(exc):
+    # Never use repr/str(exc), server message, SQL text, or catalog values.
+    if isinstance(exc, p.QueryIssue):
+        detail = exc.detail if type(exc.detail) is str and exc.detail in p.QUERY_DETAILS else "policy_invalid"
+        state = exc.sqlstate
+        state = state if type(state) is str and p.re.fullmatch(r"[0-9A-Z]{5}", state) else "unavailable"
+        return f"; detail {detail}; SQLSTATE {state}"
+    return ""
 
 
 def diagnostic_queries(conn, report=print):
@@ -120,7 +130,7 @@ def diagnostic_queries(conn, report=print):
             report(f"PASS structural {key}: {len(rows)} rows; rollback acknowledged")
         else:
             failures.append(key)
-            report(f"HOLD structural {key}: {problem.code}; collector line {location(problem)}")
+            report(f"HOLD structural {key}: {problem.code}; collector line {location(problem)}{diagnostic_detail(problem)}; rollback acknowledged")
     p.require(not failures, "contract_mismatch")
 
 
@@ -226,7 +236,7 @@ def run_phase(driver, phase, report=print):
         else:
             cleanup.append("cleanup_uncertain")
     if primary is not None:
-        report(f"HOLD {p.code_of(primary)}; collector line {location(primary)}")
+        report(f"HOLD {p.code_of(primary)}; collector line {location(primary)}{diagnostic_detail(primary)}")
     if cleanup:
         report("HOLD backend cleanup: " + ",".join(cleanup))
     if primary is not None or cleanup:

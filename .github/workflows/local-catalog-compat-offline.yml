@@ -1,13 +1,15 @@
 name: Local PostgreSQL catalog compatibility offline checks
 on:
   push:
-    branches: [test/step-50d109-local-catalog-compatibility]
+    branches: [test/step-50d109-local-catalog-compatibility, test/step-50d112-catalog-compat-corrections]
     paths:
       - "tools/dev_authz/catalog_compat/**"
+      - "tools/dev_authz/dev_readonly_preflight.py"
       - ".github/workflows/local-catalog-compat-offline.yml"
   pull_request:
     paths:
       - "tools/dev_authz/catalog_compat/**"
+      - "tools/dev_authz/dev_readonly_preflight.py"
       - ".github/workflows/local-catalog-compat-offline.yml"
 permissions:
   contents: read

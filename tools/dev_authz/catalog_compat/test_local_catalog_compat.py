@@ -1,5 +1,7 @@
 """Offline tests only: no Docker, psycopg, server, or harness entrypoint."""
 import hashlib
+from copy import deepcopy
+from dataclasses import replace
 import importlib.util
 from pathlib import Path
 import shutil
@@ -195,6 +197,154 @@ class OfflineTests(unittest.TestCase):
             self.blocked("connection_mismatch", c.run_phase, Mock(), lambda *_: "receipt", lambda _:None)
             check.assert_not_called()
         self.assertTrue(conn.closed)
+
+    def test_112_dependencies_exact_duplicates_retained_with_count_and_receipt(self):
+        old = dummy_data()
+        data = deepcopy(old)
+        edge = next(e for e in data["dependencies"] if e["object"] == 300)
+        data["dependencies"].append(dict(edge))
+        f.recount(data)
+        conn = LocalFake(data=data)
+        with c.read_transaction(conn):
+            result = p.collect_catalogs(conn)
+            self.assertEqual(result["catalogs"]["dependencies"], data["dependencies"])
+            self.assertEqual(result["catalogs"]["graph_counts"][0]["dependencies"], len(data["dependencies"]))
+            self.assertEqual(result["inventory_sha256"], p.inventory_digest(data))
+            self.assertNotEqual(result["inventory_sha256"], p.inventory_digest(old))
+        self.assertEqual(conn.info.transaction_status, 0)
+        self.assertEqual(conn.definition_calls, 0)
+
+    def test_112_dependency_duplicates_cannot_hide_count_or_missing_relationship(self):
+        data = dummy_data()
+        data["dependencies"].append(dict(data["dependencies"][0]))
+        # Do NOT adjust the independent raw count.
+        conn = LocalFake(data=data)
+        self.blocked("dependency_unresolved", c.structural_phase, conn, lambda _: None)
+        self.assertEqual(conn.definition_calls, 0)
+        self.assertEqual(conn.info.transaction_status, 0)
+        data = dummy_data()
+        data["dependencies"] = [e for e in data["dependencies"] if e["object"] != 300]
+        data["dependencies"].append(dict(data["dependencies"][0]))
+        f.recount(data)  # same total, missing exact required index edge
+        conn = LocalFake(data=data)
+        self.blocked("dependency_unresolved", c.structural_phase, conn, lambda _: None)
+        self.assertEqual(conn.definition_calls, 0)
+
+    def test_112_full_row_duplicate_exception_is_exact_registry_only(self):
+        self.assertEqual([k for k,q in p.QUERIES.items() if q.duplicate_full_rows], ["dependencies"])
+        q = p.QUERIES["dependencies"]
+        row = (1259, 17000, 0, 1259, 17001, 1, "n")
+        self.assertEqual(len(p.validated_rows([row,row],q)),2)
+        for wrong, detail in ((replace(q,key_count=6),"policy_invalid"),
+                              (replace(p.QUERIES["memberships"],duplicate_full_rows=True),"policy_invalid")):
+            with self.assertRaises(p.QueryIssue) as cm:
+                p.validated_rows([row],wrong)
+            self.assertEqual((cm.exception.code,cm.exception.detail),("result_invalid",detail))
+        # Entry bounds, types and non-null keys still apply to pg_depend.
+        for rows,code,detail in (([row]*(q.maximum+1),"result_limit","row_limit"),
+                                 ([row[:-1]+(None,)],"result_invalid","field_type"),
+                                 ([row[:-2]+(-1,"n")],"result_invalid","integer_range")):
+            with self.assertRaises(p.QueryIssue) as cm:
+                p.validated_rows(rows,q)
+            self.assertEqual((cm.exception.code,cm.exception.detail),(code,detail))
+
+    def test_112_other_duplicate_catalog_keys_still_rejected(self):
+        data = dummy_data()
+        for key in ("roles","target_acl","target_acl_counts","rpc_acl","table_rights","column_rights"):
+            with self.subTest(key=key):
+                q = p.QUERIES[key]
+                rows=[tuple(r[n] for n,_ in q.fields) for r in data[key]]
+                with self.assertRaises(p.QueryIssue) as cm:
+                    p.validated_rows(rows+[rows[0]],q)
+                self.assertEqual(cm.exception.detail,"duplicate_key")
+
+    def test_112_native_column_acl_fallback_in_both_fixed_queries(self):
+        needle = "coalesce(a.attacl,pg_catalog.acldefault('c',c.relowner))"
+        for key in ("target_acl","target_acl_counts"):
+            sql=p.STRUCTURAL_QUERIES[key].sql
+            self.assertEqual(sql.count(needle),1)
+            self.assertNotIn("'{}'::pg_catalog.aclitem[]",sql)
+            self.assertIn("JOIN pg_catalog.pg_class c ON c.oid=t.oid",sql)
+            self.assertIn("WHERE a.attnum>0 AND NOT a.attisdropped",sql)
+            self.assertIn("pg_catalog.acldefault('r',c.relowner)",sql)
+            self.assertIn("pg_catalog.acldefault('n',n.nspowner)",sql)
+        # Mocked metadata, not execution of the fixed SQL: every NULL
+        # column ACL has an independent count of zero and no exploded row.
+        data=dummy_data()
+        conn=LocalFake(data=data)
+        receipt=c.structural_phase(conn,lambda _:None)
+        self.assertEqual(receipt,p.inventory_digest(data))
+        self.assertEqual(len([r for r in data["target_acl_counts"] if r["scope"]=="column" and r["count"]==0]),len(data["columns"]))
+        self.assertFalse(any(r["scope"]=="column" for r in data["target_acl"]))
+
+    def test_112_explicit_column_acl_and_grant_option_still_reconciled(self):
+        data=dummy_data()
+        col=data["columns"][0]; t,n=col["relation"],col["number"]
+        col["acl"]="{anon=r*/postgres}"
+        data["target_acl"].append(f.record("target_acl",relation=t,scope="column",column=n,
+                                           grantor=1,grantee=2,privilege="SELECT",grantable=True))
+        count=next(r for r in data["target_acl_counts"] if (r["relation"],r["scope"],r["column"])==(t,"column",n))
+        count["count"]=1
+        right=next(r for r in data["column_rights"] if (r["relation"],r["role"],r["column"])==(t,2,n))
+        right.update(select=True,select_grant=True)
+        conn=LocalFake(data=data)
+        self.assertEqual(c.structural_phase(conn,lambda _:None),p.inventory_digest(data))
+        for mutation in ("missing_entry","wrong_count","missing_option","missing_scope"):
+            bad=deepcopy(data)
+            if mutation=="missing_entry": bad["target_acl"].pop()
+            elif mutation=="wrong_count":
+                next(r for r in bad["target_acl_counts"] if (r["relation"],r["scope"],r["column"])==(t,"column",n))["count"]=0
+            elif mutation=="missing_option":
+                next(r for r in bad["column_rights"] if (r["relation"],r["role"],r["column"])==(t,2,n))["select_grant"]=False
+            else: bad["target_acl_counts"]=[r for r in bad["target_acl_counts"] if (r["relation"],r["scope"],r["column"])!=(t,"column",n)]
+            conn=LocalFake(data=bad)
+            self.blocked("privilege_incomplete",c.structural_phase,conn,lambda _:None)
+            self.assertEqual(conn.definition_calls,0)
+            self.assertEqual(conn.info.transaction_status,0)
+
+    def test_112_safe_sqlstate_and_rollback_diagnostics(self):
+        class DriverFailure(Exception):
+            sqlstate="22023"
+        class ErrorFake(LocalFake):
+            def execute(self,sql,params=None):
+                if sql==p.STRUCTURAL_QUERIES["target_acl"].sql:
+                    self.calls.append((sql,params))
+                    self.info.transaction_status=3
+                    raise DriverFailure("PRIVATE DRIVER DETAILS: do not print this")
+                return super().execute(sql,params)
+        conn=ErrorFake()
+        lines=[]
+        self.blocked("contract_mismatch",c.diagnostic_queries,conn,lines.append)
+        self.assertEqual(len(lines),46)
+        hold=[line for line in lines if line.startswith("HOLD")]
+        self.assertEqual(len(hold),1)
+        self.assertIn("detail catalog_query; SQLSTATE 22023; rollback acknowledged",hold[0])
+        self.assertNotIn("PRIVATE", "\n".join(lines))
+        self.assertEqual(conn.info.transaction_status,0)
+        self.assertEqual(conn.definition_calls,0)
+        self.assertEqual([q for q,_ in conn.calls].count(p.ROLLBACK),46)
+
+    def test_112_malformed_diagnostic_values_are_withheld(self):
+        for bad in ("password=secret","ABC\n1","abcde","123456",None,12345):
+            issue=p.QueryIssue("query_failed","sensitive arbitrary detail",bad)
+            self.assertEqual(c.diagnostic_detail(issue),"; detail policy_invalid; SQLSTATE unavailable")
+        issue=p.QueryIssue("result_invalid","duplicate_key")
+        self.assertEqual(c.diagnostic_detail(issue),"; detail duplicate_key; SQLSTATE unavailable")
+        class BadDriver(Exception):
+            @property
+            def sqlstate(self):
+                raise RuntimeError("private")
+        self.assertIsNone(p.safe_sqlstate(BadDriver()))
+
+    def test_112_duplicate_detail_and_failure_never_definition(self):
+        conn=LocalFake()
+        conn.data["roles"].append(dict(conn.data["roles"][0]))
+        lines=[]
+        self.blocked("contract_mismatch",c.diagnostic_queries,conn,lines.append)
+        self.assertTrue(any(line.startswith("HOLD structural roles: result_invalid;") and
+                            "detail duplicate_key" in line and "rollback acknowledged" in line for line in lines))
+        self.assertEqual(conn.definition_calls,0)
+        self.assertEqual(conn.info.transaction_status,0)
 
     def test_fixture_and_reviewed_pins_static(self):
         sql = (HERE/"fixture.sql").read_text()

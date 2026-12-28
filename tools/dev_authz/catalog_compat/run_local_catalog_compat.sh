@@ -27,7 +27,7 @@ for path in dev_readonly_preflight.py Dockerfile.review-runtime requirements-liv
   }
 done
 printf '%s  %s\n' \
-  efcb46719395af1e0ae690396404bb6a7e970aedfdbbdbad43d79cc24693e816 dev_readonly_preflight.py \
+  ae048b584ca77580f7e2fbcda269541d248643fa4650b89126d21c9b6be3b1f2 dev_readonly_preflight.py \
   aa35593db58dd940b5644db360a629fc1c8e2ee031fa4460c1d615291e0d55cd Dockerfile.review-runtime \
   e1241b65be82b20333f796a1322d044a1fea70a54ae1fed0c4c68f8e491ed090 requirements-live.lock | sha256sum -c -
 [[ "$(git rev-parse "$reviewed:tools/dev_authz/verify_local_builder.py")" == 4a1d27f3bd755ea7de816c68a909d0d7b2129152 ]] || {
