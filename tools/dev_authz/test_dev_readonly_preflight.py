@@ -1747,4 +1747,285 @@ class WorkerTests(unittest.TestCase):
             self.assertEqual(p.bounded_evidence(fd,"digest"),digest)
             self.assertEqual(p.bounded_evidence(fd,"status",{"x":2}),p.read_private_digest(fd,"status.json"))
 
+
+class Step118Tests(unittest.TestCase):
+    code = Tests.code
+    """Compatibility regressions use only core fake connections and metadata."""
+    def structural(self, conn, **kw):
+        try:
+            p.start_readonly(conn)
+            return p.collect_catalogs(conn, **kw)
+        finally:
+            p.rollback(conn)
+            self.assertEqual(conn.info.transaction_status, 0)
+
+    def no_definition(self, conn):
+        self.assertNotIn(p.DEFINITION_QUERIES["rpc_definition"].sql,
+                         [sql for sql, _ in conn.calls])
+
+    def rejected_both(self, data, code):
+        for stage in ("structural", "definition"):
+            conn = Fake(data=deepcopy(data))
+            self.code(code, self.structural, conn, stage=stage,
+                      approved_digest=p.inventory_digest(data), approved=True)
+            self.no_definition(conn)
+
+    def test_118_dependency_multiplicity_retained(self):
+        old = fixture()
+        data = deepcopy(old)
+        data["dependencies"].append(dict(next(e for e in data["dependencies"] if e["object"] == 300)))
+        recount(data)
+        conn = Fake(data=data)
+        result = self.structural(conn)
+        self.assertEqual(result["catalogs"]["dependencies"], data["dependencies"])
+        self.assertEqual(result["catalogs"]["graph_counts"][0]["dependencies"], len(data["dependencies"]))
+        self.assertEqual(result["inventory_sha256"], p.inventory_digest(data))
+        self.assertNotEqual(result["inventory_sha256"], p.inventory_digest(old))
+        self.no_definition(conn)
+        # The extra physical row alone constitutes a different receipt.
+        conn = Fake(data=data)
+        self.code("inventory_drift", self.structural, conn, stage="definition",
+                  approved_digest=p.inventory_digest(old), approved=True)
+        self.no_definition(conn)
+
+    def test_118_duplicate_cannot_hide_count_or_relationship(self):
+        data = fixture()
+        data["dependencies"].append(dict(data["dependencies"][0]))
+        self.rejected_both(data, "dependency_unresolved")
+        data = fixture()
+        total = len(data["dependencies"])
+        data["dependencies"] = [e for e in data["dependencies"] if e["object"] != 300]
+        data["dependencies"].append(dict(data["dependencies"][0]))
+        self.assertEqual(len(data["dependencies"]), total)
+        self.rejected_both(recount(data), "dependency_unresolved")
+
+    def test_118_full_row_exception_registry_only(self):
+        from dataclasses import replace
+        self.assertEqual([k for k,q in p.QUERIES.items() if q.duplicate_full_rows], ["dependencies"])
+        q = p.QUERIES["dependencies"]
+        row = (1259, 17000, 0, 1259, 17001, 1, "n")
+        self.assertEqual(len(p.validated_rows([row,row], q)), 2)
+        for wrong in (replace(q,key_count=6), replace(q),
+                      replace(p.QUERIES["memberships"],duplicate_full_rows=True)):
+            with self.assertRaises(p.QueryIssue) as cm:
+                p.validated_rows([row],wrong)
+            self.assertEqual((cm.exception.code,cm.exception.detail),("result_invalid","policy_invalid"))
+        for rows,code,detail in (([row]*(q.maximum+1),"result_limit","row_limit"),
+                                 ([row[:-1]+(None,)],"result_invalid","field_type"),
+                                 ([row[:-2]+(-1,"n")],"result_invalid","integer_range"),
+                                 ([(True,)+row[1:]],"result_invalid","field_type"),
+                                 ([row[:-1]+("x"*(p.MAX_FIELD_BYTES+1),)],"result_limit","field_size")):
+            with self.assertRaises(p.QueryIssue) as cm:
+                p.validated_rows(rows,q)
+            self.assertEqual((cm.exception.code,cm.exception.detail),(code,detail))
+
+    def test_118_other_duplicates_rejected(self):
+        data=fixture()
+        data["shared_dependencies"]=[record("shared_dependencies",database=500,object=100,kind="o")]
+        for key in ("roles","target_acl","target_acl_counts","rpc_acl","table_rights","column_rights","shared_dependencies"):
+            with self.subTest(key=key):
+                q=p.QUERIES[key]
+                rows=[tuple(r[n] for n,_ in q.fields) for r in data[key]]
+                with self.assertRaises(p.QueryIssue) as cm:
+                    p.validated_rows(rows+[rows[0]],q)
+                self.assertEqual((cm.exception.code,cm.exception.detail),("result_invalid","duplicate_key"))
+
+    def test_118_native_column_acl_fallback(self):
+        needle="coalesce(a.attacl,pg_catalog.acldefault('c',c.relowner))"
+        for key in ("target_acl","target_acl_counts"):
+            sql=p.STRUCTURAL_QUERIES[key].sql
+            self.assertEqual(sql.count(needle),1)
+            self.assertNotIn("'{}'::pg_catalog.aclitem[]",sql)
+            self.assertIn("JOIN pg_catalog.pg_class c ON c.oid=t.oid",sql)
+            self.assertIn("WHERE a.attnum>0 AND NOT a.attisdropped",sql)
+            self.assertIn("pg_catalog.acldefault('r',c.relowner)",sql)
+            self.assertIn("pg_catalog.acldefault('n',n.nspowner)",sql)
+        data=fixture()
+        conn=Fake(data=data)
+        self.assertEqual(self.structural(conn)["inventory_sha256"],p.inventory_digest(data))
+        self.assertEqual(len([r for r in data["target_acl_counts"] if r["scope"]=="column" and r["count"]==0]),len(data["columns"]))
+        self.assertFalse(any(r["scope"]=="column" for r in data["target_acl"]))
+        self.no_definition(conn)
+
+    def test_118_explicit_column_acl_and_grant_option(self):
+        data=fixture()
+        col=data["columns"][0]; t,n=col["relation"],col["number"]
+        col["acl"]="{anon=r*/postgres}"
+        data["target_acl"].append(record("target_acl",relation=t,scope="column",column=n,
+                                        grantor=1,grantee=2,privilege="SELECT",grantable=True))
+        next(r for r in data["target_acl_counts"] if (r["relation"],r["scope"],r["column"])==(t,"column",n))["count"]=1
+        next(r for r in data["column_rights"] if (r["relation"],r["role"],r["column"])==(t,2,n)).update(select=True,select_grant=True)
+        conn=Fake(data=data)
+        self.assertEqual(self.structural(conn)["inventory_sha256"],p.inventory_digest(data))
+        self.no_definition(conn)
+        for mutation in ("missing_entry","wrong_count","missing_option","missing_scope"):
+            bad=deepcopy(data)
+            if mutation=="missing_entry": bad["target_acl"].pop()
+            elif mutation=="wrong_count":
+                next(r for r in bad["target_acl_counts"] if (r["relation"],r["scope"],r["column"])==(t,"column",n))["count"]=0
+            elif mutation=="missing_option":
+                next(r for r in bad["column_rights"] if (r["relation"],r["role"],r["column"])==(t,2,n))["select_grant"]=False
+            else: bad["target_acl_counts"]=[r for r in bad["target_acl_counts"] if (r["relation"],r["scope"],r["column"])!=(t,"column",n)]
+            self.rejected_both(bad,"privilege_incomplete")
+
+    def test_118_safe_query_diagnostics_and_rollback(self):
+        class DriverFailure(Exception):
+            sqlstate="22023"
+        class ErrorFake(Fake):
+            def execute(self,sql,params=None):
+                if sql==self.fail_sql:
+                    self.calls.append((sql,params))
+                    self.info.transaction_status=3
+                    raise DriverFailure(PW)
+                return super().execute(sql,params)
+        for key,detail in (("target_acl","catalog_query"),("control","control_query")):
+            conn=ErrorFake()
+            p.start_readonly(conn)
+            conn.fail_sql=p.TX_STATE if key=="control" else p.QUERIES[key].sql
+            try:
+                with self.assertRaises(p.QueryIssue) as cm:
+                    p.query_metadata(conn,"target_acl")
+                issue=cm.exception
+                self.assertEqual((issue.code,issue.detail,issue.sqlstate),("query_failed",detail,"22023"))
+                self.assertNotIn(PW,str(issue))
+            finally:
+                p.rollback(conn)
+            self.assertEqual(conn.info.transaction_status,0)
+            self.assertEqual([q for q,_ in conn.calls].count(p.ROLLBACK),1)
+            self.no_definition(conn)
+            for ack in (True,False):
+                conn=ErrorFake()
+                conn.fail_sql=p.TX_STATE if key=="control" else p.QUERIES[key].sql
+                conn.rollback_ack=ack
+                with patch.object(p,"private_write") as write:
+                    report=p.session_work("collect",TAG,PW,"/ca",FP,-1,None,lambda _:None,
+                                          "definition",PROV,p.inventory_digest(conn.data),True,connector=lambda *a:conn)
+                    write.assert_not_called()
+                self.assertEqual(set(report),set(p.report_template()))
+                self.assertEqual(report["failure"],"query_failed")
+                self.assertEqual(report["cleanup_failures"],[] if ack else ["cleanup_uncertain"])
+                self.assertEqual(report["rollback_ack_idle"],ack)
+                self.assertTrue(report["closed"])
+                self.assertIsNone(report["value"])
+                self.assertIsNone(report["inventory_sha256"])
+                self.assertNotIn(PW,json.dumps(report))
+                self.assertNotIn("22023",json.dumps(report))
+                self.assertNotIn(detail,json.dumps(report))
+                p.validate_report(report,"collect",(117,STAMP,TAG))
+                self.no_definition(conn)
+                # Feed the actual sanitized fake-worker outcome into the parent.
+                with private_folder() as (fd,path,_):
+                    phases=[]
+                    def supervisor(phase,tag,pw,ca,sha,folder,*args):
+                        phases.append(phase)
+                        t=make_phase(phase,tag,folder,fail="query_failed" if phase=="collect" else None)
+                        if phase=="collect": t["report"]=report
+                        return t
+                    sink=Mock()
+                    self.assertFalse(p.execute_collection(PW,"/ca",FP,fd,TAG,"definition",PROV,
+                                                         p.inventory_digest(conn.data),True,
+                                                         supervisor=supervisor,evidence=fake_evidence,receipt_sink=sink))
+                    sink.assert_not_called()
+                    self.assertEqual(phases,["collect","verify"])
+                    raw=(path/"status.json").read_text()
+                    status=json.loads(raw)
+                    self.assertEqual(status["status"],"HOLD")
+                    self.assertEqual(status["failure_categories"],["query_failed"])
+                    self.assertEqual(status["cleanup_failure_categories"],[] if ack else ["cleanup_uncertain"])
+                    self.assertTrue(status["exact_backend_absence_verified"])
+                    self.assertEqual(status["collection"]["report"]["rollback_ack_idle"],ack)
+                    self.assertIsNone(status["metadata_sha256"])
+                    self.assertIsNone(status["inventory_sha256"])
+                    self.assertNotIn(PW,raw)
+                    self.assertNotIn("22023",raw)
+                    self.assertNotIn(detail,raw)
+
+    def test_118_malformed_diagnostics_withheld(self):
+        for bad in ("password=secret","ABC\n1","abcde","123456",None,12345):
+            issue=p.QueryIssue("query_failed","sensitive arbitrary detail",bad)
+            self.assertEqual((issue.detail,issue.sqlstate),("policy_invalid",None))
+            self.assertNotIn("sensitive",str(issue))
+        issue=p.QueryIssue("result_invalid","duplicate_key")
+        self.assertEqual((issue.detail,issue.sqlstate),("duplicate_key",None))
+        class BadDriver(Exception):
+            @property
+            def sqlstate(self):
+                raise RuntimeError(PW)
+        self.assertIsNone(p.safe_sqlstate(BadDriver()))
+
+    def test_118_duplicate_detail_no_success_receipt(self):
+        data=fixture(); data["roles"].append(dict(data["roles"][0]))
+        conn=Fake(data=data)
+        try:
+            p.start_readonly(conn)
+            with self.assertRaises(p.QueryIssue) as cm:
+                p.query_metadata(conn,"roles")
+            self.assertEqual((cm.exception.code,cm.exception.detail),("result_invalid","duplicate_key"))
+        finally:
+            p.rollback(conn)
+        self.rejected_both(data,"result_invalid")
+        conn=Fake(data=data)
+        with patch.object(p,"private_write") as write:
+            report=p.session_work("collect",TAG,PW,"/ca",FP,-1,None,lambda _:None,"definition",PROV,
+                                  p.inventory_digest(data),True,connector=lambda *a:conn)
+            write.assert_not_called()
+        self.assertEqual(report["failure"],"result_invalid")
+        self.assertTrue(report["rollback_ack_idle"] and report["closed"])
+        self.assertIsNone(report["value"])
+        self.assertIsNone(report["inventory_sha256"])
+        self.no_definition(conn)
+
+    def test_118_exact_reviewed_source_and_manifest(self):
+        self.assertEqual(p.source_digest(),"ae048b584ca77580f7e2fbcda269541d248643fa4650b89126d21c9b6be3b1f2")
+        self.assertEqual(p.query_digest(),"10934a9b8599f3d0aa270087393c33079178c373aa7dd31aa0de74aabdaf77b3")
+        self.assertEqual((len(p.STRUCTURAL_QUERIES),len(p.DEFINITION_QUERIES)),(46,1))
+
+    def test_118_stale_provenance_rejected_before_connection(self):
+        import hashlib
+        current=p.provenance("a"*40,p.source_digest(),"sha256:"+FP,FP,160016,FP)
+        stale={"reviewed_commit":"b8306310571ceb8f98f7819030ddd8bd11a097f2",
+               "source_sha256":"efcb46719395af1e0ae690396404bb6a7e970aedfdbbdbad43d79cc24693e816",
+               "query_inventory_sha256":"364251fbe0aede97a80d839640c2bc049b1211b8de70e36f1693dd6352886ceb"}
+        with private_folder() as (fd,path,_):
+            conn=Fake()
+            report=p.session_work("collect",TAG,PW,"/ca",FP,fd,None,lambda _:None,"structural",current,connector=lambda *a:conn)
+            inv=report["inventory_sha256"]
+            meta=json.loads((path/"metadata.private.json").read_text())
+            collect=make_phase("collect",TAG,fd,write=False); collect["report"]=report
+            status={"run_id":TAG,"stage":"structural","project":p.PROJECT,"provenance":current,
+                    "time_utc":datetime.now(timezone.utc).isoformat(),"approved_prior_inventory_sha256":None,
+                    "collection":collect,"verification":make_phase("verify",TAG,fd),
+                    "cleanup_disposition":"EXACT_IDENTITY_ABSENT","requires_human_review":True,
+                    "status":"STRUCTURAL_PENDING_REVIEW","metadata_sha256":report["value"],
+                    "inventory_sha256":inv,"failure_categories":[],"cleanup_failure_categories":[],
+                    "exact_backend_absence_verified":True,"live_authorization_test_approved":False}
+            for changes in ({},*({k:v} for k,v in stale.items()),stale):
+                m,s=deepcopy(meta),deepcopy(status)
+                m["provenance"].update(changes); s["provenance"].update(changes)
+                raw=p.canon(m); md=hashlib.sha256(raw).hexdigest()
+                s["metadata_sha256"]=md; s["collection"]["report"]["value"]=md
+                statraw=p.canon(s); sd=hashlib.sha256(statraw).hexdigest()
+                with patch.object(p,"private_read",side_effect=[raw,statraw]):
+                    if changes: self.code("inventory_drift",p.validate_prior,fd,TAG,inv,md,sd,current)
+                    else: self.assertTrue(p.validate_prior(fd,TAG,inv,md,sd,current))
+            args=["--stage","definition","--project-id",p.PROJECT,"--separate-readonly-approval",
+                  "--confirmed-trusted-runtime-and-egress","--confirmed-quiet-window","--confirmed-local-private-storage",
+                  "--confirmed-structural-server-catalog-safety","--confirmed-definition-safety-and-privileged-access",
+                  "--confirmed-prior-clean-exit","--approved-structural-run",TAG,"--approved-inventory-sha256",inv,
+                  "--approved-metadata-sha256",md,"--approved-status-sha256",sd]
+            out,err=io.StringIO(),io.StringIO()
+            handlers={sig:signal.getsignal(sig) for sig in (signal.SIGINT,signal.SIGTERM,signal.SIGALRM)}
+            def prior_check(_fd,op,values):
+                self.assertEqual(op,"prior")
+                return p.validate_prior(fd,*values)
+            try:
+                with contextlib.redirect_stdout(out),contextlib.redirect_stderr(err),patch.object(p.sys.stdin,"isatty",return_value=True),patch.object(err,"isatty",return_value=True),patch.object(p,"check_environment"),patch.object(p,"check_runtime"),patch.object(p,"check_ca",return_value="/synthetic"),patch.object(p,"provenance",return_value=current),patch.object(p,"bounded_open",side_effect=[123,124]),patch.object(p,"bounded_evidence",side_effect=prior_check),patch.object(p,"private_read",side_effect=[raw,statraw]),patch.object(p.os,"close"),patch.object(p.getpass,"getpass") as password,patch.object(p,"execute_collection") as execute,patch.object(p,"connect") as connect:
+                    self.assertEqual(p.main(args),1)
+                    password.assert_not_called(); execute.assert_not_called(); connect.assert_not_called()
+                self.assertIn("inventory_drift",err.getvalue())
+                self.assertNotIn("Private run receipt",out.getvalue())
+            finally:
+                for sig,handler in handlers.items(): signal.signal(sig,handler)
+                p.STOP_REQUESTED=False
+
 if __name__=="__main__": unittest.main()

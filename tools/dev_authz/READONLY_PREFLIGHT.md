@@ -115,3 +115,79 @@ Reviewed starting head: `f2520904b7ace72c59da44e71a96c3c8c17d5ad2`. Only the exi
 Local validation: **147 collector + 99 unchanged rollback runner + 11 unchanged builder = 257 tests passed**, including all six new targeted tests and their subcases. Bash parse and all seven Python compile-only checks passed. All test connections are simulated; no Docker build or integration harness was run. No authorization SQL execution, Supabase connection, grant EXECUTE, administrative write enablement, merge or production modification.
 
 Collector source SHA-256: `efcb46719395af1e0ae690396404bb6a7e970aedfdbbdbad43d79cc24693e816`. Fixed query-set SHA-256 remains `364251fbe0aede97a80d839640c2bc049b1211b8de70e36f1693dd6352886ceb` (46 structural + one definition). Runtime lock SHA-256 remains `e1241b65be82b20333f796a1322d044a1fea70a54ae1fed0c4c68f8e491ed090`; reviewed Dockerfile SHA-256 remains `aa35593db58dd940b5644db360a629fc1c8e2ee031fa4460c1d615291e0d55cd`. The separate PR #52 reviewed SQL blob remains `cd50eab19d42916991d23a4d03fe0d934988ea05`. GitHub CI must be checked against the resulting exact head. Next gate: separate exact-head offline technical/security review, then a separately authorized isolated local catalog compatibility test preparation; no live database execution approved.
+
+## Step 50d.118 — incorporate locally verified PostgreSQL 16 compatibility corrections (2026-12-28)
+
+**HOLD for separate exact-head technical/security review. No live DEV
+collection or authorization testing is approved.** Starting draft PR #59
+head: `b8306310571ceb8f98f7819030ddd8bd11a097f2`. Incorporated collector
+byte-for-byte from the successfully tested isolated review commit
+`a701b95df3a202aba530fb22cf5b0156129be860`; no harness, adapter, synthetic
+SQL fixture, workflow or runtime changes are incorporated.
+
+- F-111-01: retain exact physical pg_depend row multiplicity only for
+  the immutable full-row dependencies registry entry. Preserve independent
+  raw counts, inventory fingerprints, existing dependency relationship
+  reconciliation, bounds, typed non-null keys and uniqueness of other
+  metadata; a duplicate cannot replace a missing required relationship.
+- F-111-02/F-111-03: both fixed target ACL and independent count queries
+  use PostgreSQL 16 native column ACL defaults via
+  `acldefault('c',c.relowner)`; preserve the independently scoped ownership,
+  dropped-column exclusion, explicit column ACL entries, effective rights
+  and grant-option reconciliation. Missing or inconsistent evidence fails
+  closed. No privilege is granted.
+- Whitelist diagnostic detail and five-character SQLSTATE only for local
+  diagnostic consumers; DEV worker/parent reporting remains category-only,
+  with the original failure and independent rollback/close uncertainty
+  retained. No raw driver error, SQL, credential or definition is logged.
+- The query manifest now fingerprints the explicit multiplicity policy.
+  Prior structural receipts tied to old commit/source/query identity must
+  be rejected even when otherwise internally consistent. Start any future
+  separately approved real DEV stage A with newly reviewed provenance;
+  do not migrate, relabel or reuse old or synthetic receipts as DEV
+  baseline evidence. Stage B still requires separate approval, clean
+  prior evidence, fresh matching inventory and exact definition safety
+  checks before the sole fixed definition query.
+
+Immutable identifiers:
+
+| Artifact | Identifier |
+|---|---|
+| Incorporated collector Git blob | `4b22f58840be3dfbdbd7c2c8fb804ae82c7c7a9b` |
+| Collector SHA-256 | `ae048b584ca77580f7e2fbcda269541d248643fa4650b89126d21c9b6be3b1f2` |
+| Query inventory SHA-256 (46 structural + 1 definition) | `10934a9b8599f3d0aa270087393c33079178c373aa7dd31aa0de74aabdaf77b3` |
+| Runtime Dockerfile SHA-256 | `aa35593db58dd940b5644db360a629fc1c8e2ee031fa4460c1d615291e0d55cd` |
+| Runtime lock SHA-256 | `e1241b65be82b20333f796a1322d044a1fea70a54ae1fed0c4c68f8e491ed090` |
+| Separate PR #52 SQL Git blob (not executed) | `cd50eab19d42916991d23a4d03fe0d934988ea05` |
+
+Historical isolated evidence (not DEV evidence): [Step 50d.114
+structural regression](https://github.com/JesterActual/HG-Website/blob/8e3d3073283e29f0b590ef39ecec8955f3babe67/tools/dev_authz/catalog_compat/STEP_50D114_EVIDENCE.md)
+and [Step 50d.116 separately gated dummy-definition regression](https://github.com/JesterActual/HG-Website/blob/61ef8451609bf38cef89871fd4d424d048e7897c/tools/dev_authz/catalog_compat/STEP_50D116_EVIDENCE.md)
+document successful 46-query structural compatibility, coherent inventory,
+rollback acknowledgements, independent backend/Docker cleanup and the
+separately gated dummy definition check. The unrelated ODIN image change
+was confirmed by the operator. See the [Step 50d.117 reconciliation](https://github.com/JesterActual/HG-Website/blob/61ef8451609bf38cef89871fd4d424d048e7897c/tools/dev_authz/catalog_compat/STEP_50D117_RECONCILIATION.md)
+for the precise scope and limitations. Original reviewed commits and
+evidence branches are retained.
+
+Offline validation: **158 collector + 99 rollback runner + 11 builder =
+268 passing tests**; Bash syntax and all seven Python compile-only checks
+passed. Eleven new tests cover the nine compatibility behaviors (including
+negative relationship/count, ACL and diagnostic subcases), exact source
+and manifest, stale receipt provenance including pre-credential/preconnect
+CLI rejection, and multiplicity-only cross-stage drift. Mocked collection
+and independent verifier reports exercise sanitized failure propagation
+and cleanup uncertainty, HOLD with no success receipt, and definition
+withholding. Existing tests remain intact. No test imports the isolated
+harness or uses a database driver/connection; all catalog metadata is
+synthetic. GitHub offline CI is checked separately at the resulting exact
+PR head, using the unchanged existing workflow.
+
+Only the collector, existing offline test module and this document are
+changed. PR #59 and PR #52 remain draft/unmerged. No Docker build or
+integration harness execution, definition collection, database-function
+invocation, authorization SQL execution, Supabase connection, EXECUTE
+grant, administrative write enablement or production modification. Local
+compatibility does not attest managed server hooks, actual effective
+privileges, installed RPC fingerprint, runtime trust or nontransactional
+effects. Those remain separately gated.

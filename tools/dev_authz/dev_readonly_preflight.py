@@ -67,13 +67,14 @@ class Query:
     minimum: int
     maximum: int
     key_count: int
+    duplicate_full_rows: bool = False
 
-def spec(sql, fields, minimum=0, maximum=2048, key_count=1):
+def spec(sql, fields, minimum=0, maximum=2048, key_count=1, *, duplicate_full_rows=False):
     # The limit is part of the closed, source-defined query inventory. One
     # extra row proves overflow rather than silently truncating evidence.
     return Query(sql.strip() + f"\nLIMIT {maximum + 1}",
                  tuple(tuple(f.split(':')) for f in fields.split()),
-                 minimum, maximum, key_count)
+                 minimum, maximum, key_count, duplicate_full_rows)
 
 STRUCTURAL_QUERIES = MappingProxyType({
     "rpc": spec(f"""
@@ -300,11 +301,14 @@ SELECT e.oid::bigint,e.evtname::text,e.evtevent::text,e.evtenabled::text,
 SELECT i.inhrelid::bigint,i.inhparent::bigint,i.inhseqno::int,i.inhdetachpending
 FROM pg_catalog.pg_inherits i ORDER BY 1,2,3
 """, "child:i parent:i seq:i detach_pending:b", key_count=3),
+    # PG16 recordMultipleDependencies permits identical pg_depend entries.
+    # Retain all physical rows for count/receipt reconciliation; only this
+    # complete seven-field key can repeat. Relationship analysis uses sets.
     "dependencies": spec("""
 SELECT d.classid::bigint,d.objid::bigint,d.objsubid::int,
  d.refclassid::bigint,d.refobjid::bigint,d.refobjsubid::int,d.deptype::text
 FROM pg_catalog.pg_depend d ORDER BY 1,2,3,4,5,6,7
-""", "class:i object:i sub:i refclass:i refobject:i refsub:i kind:s", 1, 65536, 7),
+""", "class:i object:i sub:i refclass:i refobject:i refsub:i kind:s", 1, 65536, 7, duplicate_full_rows=True),
     "shared_dependencies": spec("""
 SELECT d.dbid::bigint,d.classid::bigint,d.objid::bigint,d.objsubid::int,
  d.refclassid::bigint,d.refobjid::bigint,d.deptype::text
@@ -353,8 +357,9 @@ JOIN pg_catalog.pg_database d ON d.oid=s.subdbid WHERE d.datname=current_databas
  SELECT t.name,'schema',0,coalesce(n.nspacl,pg_catalog.acldefault('n',n.nspowner))
  FROM targets t JOIN pg_catalog.pg_namespace n ON n.oid=t.namespace_oid
  UNION ALL
- SELECT t.name,'column',a.attnum::int,coalesce(a.attacl,'{}'::pg_catalog.aclitem[])
+ SELECT t.name,'column',a.attnum::int,coalesce(a.attacl,pg_catalog.acldefault('c',c.relowner))
  FROM targets t JOIN pg_catalog.pg_attribute a ON a.attrelid=t.oid
+ JOIN pg_catalog.pg_class c ON c.oid=t.oid
  WHERE a.attnum>0 AND NOT a.attisdropped
 )
 SELECT r.relation,r.scope,r.col,a.grantor::bigint,a.grantee::bigint,a.privilege_type,a.is_grantable
@@ -370,8 +375,9 @@ SELECT t.name,'schema',0,
 FROM targets t JOIN pg_catalog.pg_namespace n ON n.oid=t.namespace_oid
 UNION ALL
 SELECT t.name,'column',a.attnum::int,
- (SELECT count(*) FROM pg_catalog.aclexplode(coalesce(a.attacl,'{}'::pg_catalog.aclitem[])))
+ (SELECT count(*) FROM pg_catalog.aclexplode(coalesce(a.attacl,pg_catalog.acldefault('c',c.relowner))))
 FROM targets t JOIN pg_catalog.pg_attribute a ON a.attrelid=t.oid
+JOIN pg_catalog.pg_class c ON c.oid=t.oid
 WHERE a.attnum>0 AND NOT a.attisdropped ORDER BY 1,2,3
 """, "relation:s scope:s column:i count:i", 20, 4096, 3),
     "table_rights": spec(TARGETS + """
@@ -515,6 +521,36 @@ def require(ok, code):
     if not ok:
         raise Blocked(code)
 
+
+# Only fixed diagnostic categories and a five-character SQLSTATE may leave
+# the local compatibility console. Exception text, SQL, values and driver
+# diagnostics are never attached to or formatted by this exception.
+QUERY_DETAILS = frozenset({
+    "catalog_query", "control_query", "result_container", "row_limit",
+    "minimum_rows", "row_shape", "field_type", "field_size", "integer_range",
+    "null_key", "duplicate_key", "policy_invalid",
+})
+
+
+class QueryIssue(Blocked):
+    def __init__(self, code, detail, sqlstate=None):
+        super().__init__(code)
+        self.detail = detail if type(detail) is str and detail in QUERY_DETAILS else "policy_invalid"
+        self.sqlstate = sqlstate if type(sqlstate) is str and re.fullmatch(r"[0-9A-Z]{5}", sqlstate) else None
+
+
+def safe_sqlstate(exc):
+    try:
+        value = getattr(exc, "sqlstate", None)
+        return value if type(value) is str and re.fullmatch(r"[0-9A-Z]{5}", value) else None
+    except Exception:
+        return None
+
+
+def require_result(ok, code, detail):
+    if not ok:
+        raise QueryIssue(code, detail)
+
 def check_environment(env):
     # Explicit kwargs, no DSN/fallback, no inherited libpq service/auth/TLS
     # overrides. Reject executable/import injection variables as well.
@@ -589,8 +625,8 @@ def one(conn, sql, state, params=None):
     try:
         cur = conn.execute(sql) if params is None else conn.execute(sql,params)
         rows = cur.fetchmany(2)
-    except Exception:
-        raise Blocked("query_failed") from None
+    except Exception as exc:
+        raise QueryIssue("query_failed", "control_query", safe_sqlstate(exc)) from None
     require_state(conn,state)
     require(isinstance(rows,(list,tuple)) and len(rows)==1
             and isinstance(rows[0],(list,tuple)), "result_invalid")
@@ -678,25 +714,31 @@ def close_checked(conn):
         raise Blocked("cleanup_uncertain") from None
 
 def validated_rows(rows,q):
-    require(isinstance(rows,(list,tuple)),"result_invalid")
-    require(len(rows)<=q.maximum,"result_limit")
-    require(len(rows)>=q.minimum,"result_invalid")
+    require_result(isinstance(rows,(list,tuple)),"result_invalid","result_container")
+    require_result(len(rows)<=q.maximum,"result_limit","row_limit")
+    require_result(len(rows)>=q.minimum,"result_invalid","minimum_rows")
+    # An opt-in must cover the entire row, never a partial key. Only the
+    # immutable dependencies registry entry opts in; no generic deduplication.
+    require_result(not q.duplicate_full_rows or
+                   (q is STRUCTURAL_QUERIES["dependencies"] and q.key_count==len(q.fields)),
+                   "result_invalid","policy_invalid")
     seen=set()
     result=[]
     for row in rows:
-        require(isinstance(row,(tuple,list)) and len(row)==len(q.fields),"result_invalid")
+        require_result(isinstance(row,(tuple,list)) and len(row)==len(q.fields),"result_invalid","row_shape")
         record={}
         for (name,kind),v in zip(q.fields,row):
             nullable=kind.startswith("?")
             typ={"s":str,"b":bool,"i":int}[kind[-1]]
-            require((v is None and nullable) or type(v) is typ,"result_invalid")
+            require_result((v is None and nullable) or type(v) is typ,"result_invalid","field_type")
             if type(v) is str:
-                require(len(v.encode("utf-8"))<=MAX_FIELD_BYTES,"result_limit")
+                require_result(len(v.encode("utf-8"))<=MAX_FIELD_BYTES,"result_limit","field_size")
             if type(v) is int:
-                require(0<=v<=9223372036854775807,"result_invalid")
+                require_result(0<=v<=9223372036854775807,"result_invalid","integer_range")
             record[name]=v
         key=tuple(row[:q.key_count])
-        require(None not in key and key not in seen,"result_invalid")
+        require_result(None not in key,"result_invalid","null_key")
+        require_result(q.duplicate_full_rows or key not in seen,"result_invalid","duplicate_key")
         seen.add(key)
         result.append(record)
     return result
@@ -712,8 +754,8 @@ def query_metadata(conn,key,*,definition_gate=None):
     q=registry[key]
     try:
         rows=conn.execute(q.sql).fetchmany(q.maximum+1)
-    except Exception:
-        raise Blocked("query_failed") from None
+    except Exception as exc:
+        raise QueryIssue("query_failed", "catalog_query", safe_sqlstate(exc)) from None
     require_state(conn,2)
     return validated_rows(rows,q)
 
@@ -765,7 +807,8 @@ def sha(value):
     return hashlib.sha256(canon(value)).hexdigest()
 
 def query_digest():
-    return sha({k:{"sql":q.sql,"fields":q.fields,"min":q.minimum,"max":q.maximum,"key":q.key_count}
+    return sha({k:{"sql":q.sql,"fields":q.fields,"min":q.minimum,"max":q.maximum,"key":q.key_count,
+                   "duplicate_full_rows":q.duplicate_full_rows}
                 for k,q in QUERIES.items()})
 
 def inventory_digest(data):
