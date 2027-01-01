@@ -191,3 +191,165 @@ grant, administrative write enablement or production modification. Local
 compatibility does not attest managed server hooks, actual effective
 privileges, installed RPC fingerprint, runtime trust or nontransactional
 effects. Those remain separately gated.
+
+## Step 50d.124 — PostgreSQL 17 compatibility candidate (2026-12-31)
+
+**HOLD for live use.** The operator reported the DEV management dashboard
+version `17.12.0.002` during Step 50d.123. The candidate is restricted to
+the single anticipated PostgreSQL 17.12 integer `170012` and profile
+`postgresql-17.12-linux-amd64-v1`; the managed build-to-integer mapping is
+**not independently attested by this offline implementation**. No
+connection is authorized to establish it. The reviewed PG16 collector
+and all PG16 regression evidence remain at
+`b19ae853df1950332843a272e4f3a38b40d560ba` and the prior reviewed refs.
+All earlier sections are historical records, not instructions or approval
+to run the new candidate. PR #52 remains unmerged. The fixed DEV project,
+direct endpoint, TLS validation, evidence privacy, immutable runtime
+and SQL artifact checks remain unchanged.
+
+### Exact contract and preconnection gate (F-123-01, F-123-03)
+
+- Both collection and independent verification require the exact reviewed
+  PG17 profile and server integer before their first application-issued
+  SQL. A TLS/libpq handshake is **not** proof that login is harmless.
+  The server-version catalog result must independently match.
+- Before credentials or worker START, require distinct confirmations of
+  independently reviewed provider build mapping, no login/auth/startup
+  hook risk, and replication/collation baseline, plus the existing
+  runtime, egress, quiet-window, private storage and catalog assurance
+  gates. New profile inputs are `--reported-provider-version`,
+  `--confirmed-provider-version-mapping`,
+  `--confirmed-no-login-event-or-startup-hooks`,
+  `--confirmed-replication-collation-baseline`,
+  `--reviewed-locale-sha256` and `--reviewed-preload-sha256`.
+  These are mandatory evidence-linked assertions, **not automated
+  attestation**; unknown, stale or conflicting evidence is HOLD.
+  Independent existing records must cover the managed binary, provider,
+  extension and preload identities, authentication/session hooks,
+  role/database defaults, TLS/CA/egress and operator quiet window.
+- Each prior receipt binds the exact commit/source, profile/provider
+  version, current integer, manifest (including query order and control
+  statements), immutable lock and image, reviewed CA, protected baseline
+  digests and confirmations. New run identifiers use
+  `hg-preflight124-`; PG16 or other-profile receipts are not reusable.
+  A different managed patch/build or major version requires new review.
+- The fixed `database` query adds `dathasloginevt`, provider/locale/
+  collation fields and an independent default collation anchor.
+  `event_triggers` adds owner. Event, preload and subscription metadata
+  are checked early, before any selected raw routine source or deparse.
+  The login flag must be false; only disabled login events with no tags
+  are structurally admissible, and owners/functions/states/counts must
+  resolve. Enabled login or contradictory flags are HOLD, never worked
+  around by disabling triggers. No login trigger fixture may be
+  activated under this approval.
+
+### Fixed 46-query inventory, rights, and dependencies (F-123-02, F-123-05, F-123-06)
+
+The named structural inventory remains exactly 46 queries and the
+definition allowlist remains exactly one query. Changes to existing
+structural contracts:
+- `database`: exact nonsecret locale/provider, recorded collation version,
+  default collation OID/name/namespace/owner/provider; no arbitrary
+  settings or new query parameters.
+- `graph_counts`: independent count of current-database subscriptions.
+  `event_triggers`, `preload`, and `subscriptions` are ordered before
+  detailed routine inventory; `subscriptions` adds `subfailover`.
+- `columns`, `dependency_columns`: independently match type/identity/
+  collation; `indexes`: exact key collation vector checked against the
+  independent key count and corresponding direct columns.
+- `table_rights`: explicit MAINTAIN and MAINTAIN WITH GRANT OPTION.
+  The raw privilege code is `m` for tables only. Both native ACL/count
+  queries retain PostgreSQL default expansion and native column ACL
+  fallback. No column MAINTAIN exists; table owner grant options remain
+  independent of revoked ordinary rights. The expected predefined
+  `pg_maintain` role is OID 6337, with guarded flags, and inherited
+  ordinary MAINTAIN but no implicit maintenance grant option from that
+  role alone. Reconcile all roles/table results with native raw ACL,
+  exploded ACL, count and membership graph. Direct, PUBLIC, inherited,
+  SET+INHERIT and ADMIN paths involving prohibited identities cause HOLD
+  where maintenance or privileged role reachability is exposed.
+- Unclassified dependency relationships remain review-only; unknown
+  dependency kinds and malformed OID/subobject fields are rejected.
+  Preserve duplicate physical pg_depend rows and exact counts, strict
+  CHECK expression/column edges, ordinary/constraint-owned indexes and
+  INCLUDE, trigger/FK endpoints, sequences, shared dependencies,
+  pinned roles, language/declaration/handler OIDs and strict five typed
+  NULL default nodes. No generic deparse or custom-function invocation.
+- Locale digest is canonical sorted JSON SHA-256 of precisely the fixed
+  locale/default-collation anchor fields defined by `LOCALE_FIELDS`
+  (not the database OID, owner or login flag); preload digest is the
+  canonical JSON SHA-256 of the one-row fixed preload inventory.
+  Neither digest may be derived for approval by connecting to the
+  unreviewed server. Only noncollatable (0) and reviewed database-
+  default (100) scoped column/index/graph collations are supported.
+  Unknown/other collations, inconsistent types/columns/indexes, enabled
+  or failover subscriptions, missing count or unresolved publication
+  relations/schema links HOLD. Disabled subscription metadata is still
+  inventory, not replication safety clearance. Publication and other
+  dependency data must be reviewed for later mutation readiness.
+- Nontransactional sequence advances, foreign relations, replication,
+  dynamic SQL, extension/custom types, jobs/webhooks, triggers and
+  managed hooks require independent review; catalog inventory is not
+  side-effect clearance.
+
+### Transactions, definition stage, and evidence (F-123-04, F-123-05)
+
+Retain the fixed 35s/3s/45s collection statement/lock/idle transaction
+limits and 1s/500ms/3s verifier limits. Add a 48s collection transaction
+timeout and 4s verifier timeout; keep the existing outer supervisor
+50s/18s ceilings, 10s handshake, 8s absence window, 5s stop grace and
+10s evidence bound. Exact effective version, timeout controls,
+read-only, role/search-path, enabled event-triggers control and
+repeatable-read state are checked before/after catalog queries. No
+trigger toggle, COMMIT, reconnect fallback or remote backend termination.
+Each verifier poll uses a fresh bounded read-only transaction, checks
+safe startup/locale/preload/subscription consistency and exact backend
+identity absence, and must independently acknowledge rollback and close.
+A timeout or absent backend without rollback ACK remains HOLD. Preserve
+primary failure and cleanup category; no raw driver message or private
+catalog result in public status. Real server timing and compatibility
+remain untested; the additional checks intentionally fail closed if
+they cannot fit the fixed budgets.
+
+Definition collection remains a separately approved fresh transaction
+after a coherent same-profile structural inventory and verified prior
+receipt. It rechecks full matching inventory (activity is separately
+reviewed), exact RPC identity, deparse-safe declaration and dependencies.
+The fixed single RPC definition result additionally returns the exact
+server JSONB fingerprint input. Before accepting the fingerprint, the
+client parses and reconciles its four elements (definition, owner,
+fixed proconfig, ordered raw ACL items) and recomputes SHA-256 of its
+UTF-8 bytes. The redundant raw input is removed before persistence.
+No other definition is requested, no function is invoked, and no
+previous PG16 fingerprint constitutes PG17 approval. Native PG17
+serialization and fingerprint construction must be tested later on a
+harmless separately gated local dummy fixture.
+
+### Offline evidence and next gate
+
+Only these three files change; reviewed PG16 source and all previously
+recorded evidence remain available unchanged in the base commit.
+Candidate source SHA-256:
+`c546ebca0635202b764d6ab90471c6e8a013b7eea2193d6bf6b906313e2b7c8d`.
+Versioned query/control manifest SHA-256:
+`3f85ef939e766c50783455478a9ad00298d3d1745529276290a8fc3f68040e53`.
+The existing offline tests retain the prior fixture behaviors and extend
+them with targeted negatives (nine new test methods, 277 passing tests across
+the offline suite; Bash parse and seven Python compile checks passed) for
+exact handshake/receipt profile, native
+MAINTAIN ACL/option and role paths, login metadata and startup HOLD,
+timeout/rollback uncertainty, strict dependencies and independent
+fingerprint recomputation, locale/replication baseline drift and
+sanitized failure propagation. Fake connections and local stdlib IPC/
+filesystem tests only; no actual definitions, database functions or
+SQL are executed. Exact-head offline CI is verified separately.
+
+Next: independent technical/security review of the exact draft head,
+then a separately approved isolated, pinned PostgreSQL 17 compatibility
+harness design and structural-only test. Separately gated dummy
+definition testing requires further approval. Only after successful
+local compatibility, evidence review and a separately approved
+managed DEV baseline reconciliation may live-readiness be reconsidered.
+No production access, Supabase connection, integration build/execution,
+authorization SQL, grants, administrative writes or PR merges under
+Step 50d.124.
