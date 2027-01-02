@@ -493,3 +493,166 @@ draft review branch, without rebasing or importing content changes.
 The reviewed runtime Dockerfile and requirements lock blobs remain
 identical to the reviewed base and updated DEV. Exact-head GitHub CI
 is checked separately after the commit.
+
+## Step 50d.128 — protected startup evidence and continuous freshness (draft)
+
+**Offline preparation only.** This section supersedes the Step 50d.126
+receipt intake, profile and early event gate requirements. It does not
+approve any database connection, collection, invocation, integration
+harness or authorization SQL. Starting reviewed head:
+`d92b1b753ed271215385b8e09cc9854ad90e2cbe`. The PostgreSQL 16 collector,
+prior evidence and PR #52 SQL artifact remain preserved. The exact
+candidate profile is `postgresql-17.12-linux-amd64-v3`, with a new
+`hg-preflight128-` run identity prefix; older structural receipts cannot
+authorize this candidate's definition stage.
+
+### F-127-01 — protected evidence and timestamp binding
+
+In a future separately approved procedure, the private, locally trusted
+evidence root must already contain two independent, reviewed canonical
+UTF-8 JSON records named `login_event_evidence.json` and
+`quiet_window_evidence.json`. They must be distinct regular files owned
+by the runtime effective UID, mode 0600, singly linked, at most 4096
+bytes, with no symlink or writable ancestor; the root itself must be
+mode 0700 on the already reviewed local filesystem. They are opened
+read-only through the same anchored directory descriptor used for
+subsequent run folders, with bounded reads and before/after stat checks.
+Output writing remains restricted to the original per-run output names.
+
+Each exact record has these common fields from the reviewed startup
+receipt (no additional fields or omitted keys):
+
+- project, direct_host, database, database_oid, server_profile,
+  server_version, provider_version;
+- reviewed_commit, source_sha256, query_inventory_sha256, runtime_image,
+  ca_sha256, server_baseline_sha256, locale_sha256, preload_sha256;
+- observed_at_utc, quiet_start_utc, quiet_end_utc.
+
+The login record additionally has `kind: "login_event_flag"` and
+`has_login_event: false` (JSON boolean); the quiet record additionally
+has `kind: "quiet_window"` and `quiet_window_confirmed: true`. All
+timestamps must use the exact canonical UTC representation already
+required by the receipt. The independently reviewed record SHA-256
+values supplied in the existing CLI evidence-digest fields must match
+the actual canonical bytes; the startup receipt binds both of those
+digests and all exact record fields. Both records are retained inside
+private provenance, not printed. Reusing older evidence hashes with
+renewed timestamps, substituting another project or baseline, altering
+record types or extra fields, missing/unreadable/unprotected records or
+a malformed receipt all withhold credentials and connection. Prior-stage
+validation continues to compare complete canonical provenance.
+
+The normalized records are an independent human-reviewed evidence
+contract, **not** cryptographic provider attestation. The independent
+reviewer must obtain, retain and authenticate the underlying authority
+and approve the exact record digests outside the collector; do not
+generate purported evidence from an operator checkbox, from this
+document, from a new timestamp, or from the collector's own
+postconnection checks. No actual DEV evidence files were obtained or
+created in this step. A future evidence review must establish whether
+the authoritative login flag and quiet-window evidence are obtainable.
+Absent that evidence, live DEV remains HOLD.
+
+### F-127-02 — continuous UTC and monotonic freshness
+
+A single transient deadline is anchored when startup provenance first
+validates, using the lesser of remaining quiet-window duration and
+the one-hour maximum evidence age. A conservative monotonic sample
+precedes the UTC sample; the parent transfers the original immutable
+anchor to each spawned collection/verifier worker and refuses a worker
+START without it. The monotonic deadline is never refreshed at a phase
+boundary and is not persisted or compared across separate invocations.
+Each admission reserve remains a minimum, not a promise that final
+cleanup fits within the interval.
+
+Recheck before/after control and structural catalog query dispatch,
+before read-only BEGIN, after connection identity handoff, before the
+selected raw routine source and separately approved definition query,
+after catalog validation, before independent verifier connection and
+absence polling, after metadata write and before final status receipt.
+UTC must remain inside the independently reviewed bounds and not
+precede the original UTC sample; monotonic elapsed time cannot extend
+the deadline even when wall time is held back. Existing bounded
+timeouts and rollback/close/reap finalization are retained. Expiry
+withholds new data collection and new connections; rollback, descriptor
+closure and bounded worker cleanup remain permissible. A blocked or
+late result cannot yield a valid positive terminal receipt and exit 0.
+If independent cleanup could not be established by expiry, report HOLD
+rather than assume absence. Prior-stage evidence still requires the
+same currently valid receipt; a new independent approval requires a
+new structural stage.
+
+### F-127-03 — early event declaration and dependency reconciliation
+
+Before selected raw routine source collection, validate exact PostgreSQL
+17 projected event_trigger and cstring pseudo-type layouts, including
+binary I/O, typmod, collation and projected default fields; verify the
+builtin I/O identities, namespace owner, internal language declaration
+and internal language validator. Native cstring binary I/O functions
+are stable, not immutable (PostgreSQL REL_17_12 pg_type.dat and
+pg_proc.dat). Fields suppressed by the existing fixed catalog projection
+are not claimed to have been inspected. The candidate conservatively
+supports only event functions using the independently reconciled
+standard PL/pgSQL language/handler anchors; other languages or
+unsupported dependencies HOLD. No function is invoked.
+
+Require exact normal function namespace/language edges except for
+pinned endpoints (public namespace is the special nonpinned builtin
+namespace), the required normal event-to-function edge, unique
+resolved optional extension edges (at most one extension membership),
+and exact applicable shared owner edges for event and function;
+also reconcile the scoped PL/pgSQL language/handler edges.
+Well-formed nonowner unpinned shared ACL references are allowed for
+the function/language; this early gate does not claim to reconstruct
+an arbitrary routine ACL from a catalog that does not project it.
+Duplicate copies of required or optional scoped edges fail closed,
+while ordinary pg_depend row multiplicity elsewhere remains preserved.
+Any unresolved or unsupported relationship withholds the selected
+raw routine query and separately gated definition query. This is
+structural catalog consistency, not a conclusion that event code or
+server extensions are harmless.
+
+### F-127-04 — verifier checks even an empty event inventory
+
+The independent absence verifier always fetches dependencies,
+shared_dependencies and catalog_ids, including when the event inventory
+is empty. It checks physical counts and fixed class identities and
+rejects orphan event-object or event-reference rows; if events exist,
+the same bounded declaration and dependency checks are required before
+the exact absence query. The verifier never dispatches the selected
+routine-source or definition query. The additional bounded catalog
+queries can cause a conservative HOLD under the existing short
+verifier timeout; neither performance nor PostgreSQL 17 compatibility
+has been established by the offline fixtures. The SQL allowlist still
+contains exactly 46 structural and one separately gated definition
+query, with unchanged SQL text and runtime pins.
+
+Six added targeted offline test methods (multiple adverse subcases)
+cover protected descriptor intake, malformed/duplicate/oversized JSON,
+permissions, links, missing evidence, timestamp renewal, exact record
+binding, wall and monotonic expiry before sensitive dispatch, inherited
+worker deadline and phase expiry, early declaration/dependency
+reconciliation, rollback/close, empty-inventory verifier consistency,
+and withheld absence/definition. Existing CLI tests additionally cover
+missing and altered records before password and worker start. These
+tests use only synthetic objects, fake connections, and bounded
+local stdlib file/IPC machinery.
+
+Candidate source SHA-256:
+`5b5e18be26d9db25b6a66c92e6fe68368f290db9ef0b1628ef3dbd261b00f7be`.
+Versioned query/control manifest SHA-256:
+`f8b9b5f98d0c68b321e1a977935a57045547d094e90b0cd10e41d47731ca4188`.
+
+Next gate: independent Step 50d.129 review of this exact draft head
+and exact-head offline CI before any authorization for isolated
+PostgreSQL 17 compatibility testing. Managed DEV access remains HOLD.
+
+Offline implementation validation: all 291 stdlib unit tests passed
+(11 local-builder, 99 rollback-runner, 181 preflight), the existing
+probe Bash syntax parse passed, and all seven Python source compile
+checks passed. Only the three approved files differ from the reviewed
+starting tree. The updated DEV tree at
+`37b9b57e7e6751471742d63d8061f8de7a59c841` differs from the prior base
+`b19ae853df1950332843a272e4f3a38b40d560ba` only in the two INTEL-004
+HTML files; neither overlaps this candidate. GitHub CI is checked
+separately against the exact resulting head, without a merge.

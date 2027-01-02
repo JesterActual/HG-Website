@@ -18,7 +18,7 @@ from unittest.mock import patch, Mock
 
 import dev_readonly_preflight as p
 
-TAG="hg-preflight126-"+"a"*32
+TAG="hg-preflight128-"+"a"*32
 STAMP="2026-12-26T17:00:00+00:00"
 FP="b"*64
 PW="synthetic-not-a-real-credential"
@@ -40,7 +40,11 @@ STARTUP=p.startup_receipt_payload("a"*40,p.source_digest(),"sha256:"+FP,FP,FP,
     login_event_flag=False,login_evidence_sha="c"*64,quiet_evidence_sha="d"*64,
     observed_at=(NOW-timedelta(seconds=1)).isoformat(),
     quiet_start=(NOW-timedelta(seconds=5)).isoformat(),quiet_end=(NOW+timedelta(minutes=45)).isoformat())
-PROFILE_KW.update(startup_receipt=STARTUP,startup_receipt_sha=p.sha(STARTUP))
+STARTUP_RECORDS={kind:p.startup_evidence_record(STARTUP,kind) for kind in ("login","quiet")}
+STARTUP.update(login_flag_evidence_sha256=p.sha(STARTUP_RECORDS["login"]),
+               quiet_window_evidence_sha256=p.sha(STARTUP_RECORDS["quiet"]))
+PROFILE_KW.update(startup_receipt=STARTUP,startup_receipt_sha=p.sha(STARTUP),
+                  startup_evidence_records=STARTUP_RECORDS)
 PROV=p.provenance("a"*40,p.source_digest(),"sha256:"+FP,FP,170012,FP,**PROFILE_KW)
 DEFINITION_TEXT="fixture definition"
 DEFINITION_PAYLOAD=json.dumps([DEFINITION_TEXT,1,['search_path=""'],["postgres=X*/postgres"]],ensure_ascii=False)
@@ -187,6 +191,12 @@ def fixture():
             d["routine_catalog"].append(record("routine_catalog",oid=rid,schema="pg_catalog",name=rname,
                 owner=10,language="internal",kind="f",return_oid=ret,args=str(arg),internal_source=rname,
                 namespace=11,language_oid=12,strict=True,parallel="s",volatility="i",nargs=1,cost="1",rows="0"))
+    next(t for t in d["types"] if t["oid"]==2275).update(receive=2500,send=2501)
+    for rid,name,arg,ret in ((2500,"cstring_recv",2281,2275),(2501,"cstring_send",2275,17),
+                              (2246,"fmgr_internal_validator",26,2278)):
+        d["routine_catalog"].append(record("routine_catalog",oid=rid,schema="pg_catalog",name=name,
+            owner=10,language="internal",kind="f",return_oid=ret,args=str(arg),internal_source=name,
+            namespace=11,language_oid=12,strict=True,parallel="s",volatility="s",nargs=1,cost="1",rows="0"))
     d["types"].append(record("types",oid=2279,schema="pg_catalog",name="trigger",kind="p",
         namespace=11,owner=10,defined=True,category="P",length="4",byval=True))
     d["types"].append(record("types",oid=2280,schema="pg_catalog",name="language_handler",kind="p",
@@ -1317,7 +1327,7 @@ class Step103Tests(unittest.TestCase):
                         if fail: raise OSError(PW)
                 handlers={s:signal.getsignal(s) for s in (signal.SIGINT,signal.SIGTERM,signal.SIGALRM)}
                 try:
-                    with contextlib.redirect_stdout(out),contextlib.redirect_stderr(err),                             patch.object(p.sys.stdin,"isatty",return_value=True),patch.object(err,"isatty",return_value=True),                             patch.object(p,"check_environment"),patch.object(p,"check_runtime"),                             patch.object(p,"check_ca",return_value="/synthetic"),patch.object(p,"provenance",return_value=PROV),patch.object(p,"source_digest",return_value=PROV["source_sha256"]),                             patch.object(p,"bounded_open",side_effect=[123,124]),patch.object(p.getpass,"getpass",return_value=PW),                             patch.object(p,"execute_collection",side_effect=execute),patch.object(p.os,"close",side_effect=close),                             patch.object(p,"connect",side_effect=AssertionError):
+                    with contextlib.redirect_stdout(out),contextlib.redirect_stderr(err),                             patch.object(p.sys.stdin,"isatty",return_value=True),patch.object(err,"isatty",return_value=True),                             patch.object(p,"check_environment"),patch.object(p,"check_runtime"),                             patch.object(p,"check_ca",return_value="/synthetic"),patch.object(p,"provenance",return_value=PROV),patch.object(p,"source_digest",return_value=PROV["source_sha256"]),                             patch.object(p,"read_startup_evidence",return_value=STARTUP_RECORDS),patch.object(p,"bounded_open",side_effect=[123,124]),patch.object(p.getpass,"getpass",return_value=PW),                             patch.object(p,"execute_collection",side_effect=execute),patch.object(p.os,"close",side_effect=close),                             patch.object(p,"connect",side_effect=AssertionError):
                         rc=p.main(args)
                     self.assertEqual(closed,[124,123])
                     # The staged CLI now retains its fail-closed signal
@@ -1542,7 +1552,7 @@ class Step105Tests(unittest.TestCase):
                 for obj,key,opts in (
                     (p.sys.stdin,"isatty",{"return_value":True}),(err,"isatty",{"return_value":True}),
                     (p,"check_environment",{}),(p,"check_runtime",{}),(p,"check_ca",{"return_value":"/synthetic"}),
-                    (p,"provenance",{"return_value":PROV}),(p,"source_digest",{"return_value":PROV["source_sha256"]}),(p,"bounded_open",{"side_effect":[123,124]}),
+                    (p,"provenance",{"return_value":PROV}),(p,"source_digest",{"return_value":PROV["source_sha256"]}),(p,"read_startup_evidence",{"return_value":STARTUP_RECORDS}),(p,"bounded_open",{"side_effect":[123,124]}),
                     (p.getpass,"getpass",{"return_value":PW}),(p,"execute_collection",{"side_effect":execute}),
                     (p.os,"close",{"side_effect":close}),(p,"connect",{"side_effect":AssertionError})):
                     stack.enter_context(patch.object(obj,key,**opts))
@@ -1599,7 +1609,7 @@ class Step105Tests(unittest.TestCase):
             with self.cli_fixture(out,err,closed.append),patch.object(p.signal,"signal",side_effect=tracked):
                 self.assertEqual(p.main(self.cli_args()),1)
                 p.execute_collection.assert_not_called()
-            self.assertEqual(fired,[sig]); self.assertFalse(closed)
+            self.assertEqual(fired,[sig]); self.assertEqual(closed,[123])
             self.assertIn("operator_interrupted",err.getvalue())
 
     def test_105_inherited_signal_mask_refuses_before_runtime(self):
@@ -2006,8 +2016,8 @@ class Step118Tests(unittest.TestCase):
         self.no_definition(conn)
 
     def test_118_exact_reviewed_source_and_manifest(self):
-        self.assertEqual(p.source_digest(),"993100c3a25eff14271762f92a3968cf93cc200b8b2e34fcaca1be417164ca1d")
-        self.assertEqual(p.query_digest(),"81af0251156c951c1bbea3abb8904a3c240641b7b06b757524db41a2f93340e4")
+        self.assertEqual(p.source_digest(),"5b5e18be26d9db25b6a66c92e6fe68368f290db9ef0b1628ef3dbd261b00f7be")
+        self.assertEqual(p.query_digest(),"f8b9b5f98d0c68b321e1a977935a57045547d094e90b0cd10e41d47731ca4188")
         self.assertEqual((len(p.STRUCTURAL_QUERIES),len(p.DEFINITION_QUERIES)),(46,1))
 
     def test_118_stale_provenance_rejected_before_connection(self):
@@ -2049,7 +2059,7 @@ class Step118Tests(unittest.TestCase):
                 self.assertEqual(op,"prior")
                 return p.validate_prior(fd,*values)
             try:
-                with contextlib.redirect_stdout(out),contextlib.redirect_stderr(err),patch.object(p.sys.stdin,"isatty",return_value=True),patch.object(err,"isatty",return_value=True),patch.object(p,"check_environment"),patch.object(p,"check_runtime"),patch.object(p,"check_ca",return_value="/synthetic"),patch.object(p,"provenance",return_value=current),patch.object(p,"source_digest",return_value=current["source_sha256"]),patch.object(p,"bounded_open",side_effect=[123,124]),patch.object(p,"bounded_evidence",side_effect=prior_check),patch.object(p,"private_read",side_effect=[raw,statraw]),patch.object(p.os,"close"),patch.object(p.getpass,"getpass") as password,patch.object(p,"execute_collection") as execute,patch.object(p,"connect") as connect:
+                with contextlib.redirect_stdout(out),contextlib.redirect_stderr(err),patch.object(p.sys.stdin,"isatty",return_value=True),patch.object(err,"isatty",return_value=True),patch.object(p,"check_environment"),patch.object(p,"check_runtime"),patch.object(p,"check_ca",return_value="/synthetic"),patch.object(p,"provenance",return_value=current),patch.object(p,"source_digest",return_value=current["source_sha256"]),patch.object(p,"read_startup_evidence",return_value=STARTUP_RECORDS),patch.object(p,"bounded_open",side_effect=[123,124]),patch.object(p,"bounded_evidence",side_effect=prior_check),patch.object(p,"private_read",side_effect=[raw,statraw]),patch.object(p.os,"close"),patch.object(p.getpass,"getpass") as password,patch.object(p,"execute_collection") as execute,patch.object(p,"connect") as connect:
                     self.assertEqual(p.main(args),1)
                     password.assert_not_called(); execute.assert_not_called(); connect.assert_not_called()
                 self.assertIn("inventory_drift",err.getvalue())
@@ -2362,7 +2372,7 @@ class Step126Tests(unittest.TestCase):
             "--reviewed-startup-receipt-sha256",p.sha(STARTUP)]
         end=p.utc_timestamp(STARTUP["quiet_end_utc"],"provenance_mismatch")
         for mode,extra in (("missing",[]),("expired",inputs),("password_expiry",inputs),
-                           ("late_expiry",inputs),("missing_flag",inputs[:2]+inputs[4:])):
+                           ("late_expiry",inputs),("missing_flag",inputs[:2]+inputs[4:]),("missing_records",inputs),("altered_records",inputs)):
             with self.subTest(mode=mode):
                 out,err=io.StringIO(),io.StringIO()
                 clock=Mock(return_value=end if mode=="expired" else NOW)
@@ -2383,17 +2393,22 @@ class Step126Tests(unittest.TestCase):
                             (p,"check_environment",{}),(p,"check_runtime",{}),
                             (p,"check_ca",{"return_value":"/synthetic"}),
                             (p,"source_digest",{"return_value":PROV["source_sha256"]}),
-                            (p,"utc_now",{"side_effect":clock}),(p,"bounded_open",{"side_effect":[123,124]}),
+                            (p,"utc_now",{"side_effect":clock}),(p,"read_startup_evidence",{"return_value":STARTUP_RECORDS}),(p,"bounded_open",{"side_effect":[123,124]}),
                             (p.os,"close",{"side_effect":close}),
                             (p,"connect",{"side_effect":AssertionError})):
                             stack.enter_context(patch.object(obj,key,**opts))
+                        if mode=="missing_records":
+                            stack.enter_context(patch.object(p,"read_startup_evidence",side_effect=p.Blocked("evidence_failed")))
+                        if mode=="altered_records":
+                            records=deepcopy(STARTUP_RECORDS); records["quiet"]["quiet_window_confirmed"]=False
+                            stack.enter_context(patch.object(p,"read_startup_evidence",return_value=records))
                         cred=stack.enter_context(patch.object(p.getpass,"getpass",side_effect=lambda *_:password()))
                         run=stack.enter_context(patch.object(p,"execute_collection",side_effect=execute))
                         self.assertEqual(p.main(base+extra),1)
                         if mode not in ("password_expiry","late_expiry"): cred.assert_not_called()
                         if mode!="late_expiry": run.assert_not_called()
                         p.connect.assert_not_called()
-                    self.assertIn("provenance_mismatch" if mode.startswith("missing") else "evidence_expired",
+                    self.assertIn("evidence_failed" if mode=="missing_records" else "provenance_mismatch" if mode.startswith("missing") or mode=="altered_records" else "evidence_expired",
                                   err.getvalue())
                     self.assertNotIn("Private status receipt SHA-256",out.getvalue())
                     self.assertNotIn(PW,out.getvalue()+err.getvalue())
@@ -2433,6 +2448,8 @@ class Step126Tests(unittest.TestCase):
         d["routine_catalog"].append(record("routine_catalog",**r))
         d["event_triggers"].append(record("event_triggers",oid=18000,name="disabled_synthetic",
             event="login",enabled="D",owner=1,function=18001))
+        add_dep(d,"pg_proc",18001,"pg_namespace",2200,"n")
+        add_dep(d,"pg_proc",18001,"pg_language",16390,"n")
         add_dep(d,"pg_event_trigger",18000,"pg_proc",18001,"n")
         return recount(d)
 
@@ -2513,5 +2530,210 @@ class Step126Tests(unittest.TestCase):
                 with patch.object(p,"private_read",side_effect=[raw,statusraw]):
                     if target is None: self.assertTrue(p.validate_prior(fd,TAG,inv,md,sd,PROV))
                     else: self.code("inventory_drift",p.validate_prior,fd,TAG,inv,md,sd,PROV)
+
+
+class Step128Tests(unittest.TestCase):
+    """All records, clocks, credentials and connections here are synthetic."""
+    code=Tests.code
+    structural=Step118Tests.structural
+    no_definition=Step118Tests.no_definition
+    event_fixture=Step126Tests.event_fixture
+
+    def test_128_protected_canonical_record_intake(self):
+        with private_folder() as (_,path,rootfd):
+            files=[path.parent/n for n in p.STARTUP_EVIDENCE_NAMES]
+            for file,kind in zip(files,("login","quiet")):
+                file.write_bytes(p.canon(STARTUP_RECORDS[kind])); file.chmod(0o600)
+            self.assertEqual(p.read_startup_evidence(rootfd),STARTUP_RECORDS)
+            original=files[0].read_bytes()
+            for raw,code in ((original+b"\n","provenance_mismatch"),
+                             (b'{"kind":"one","kind":"two"}',"provenance_mismatch"),
+                             (b'[]',"provenance_mismatch"),
+                             (b"x"*(p.MAX_STARTUP_EVIDENCE_BYTES+1),"evidence_failed")):
+                files[0].write_bytes(raw)
+                self.code(code,p.read_startup_evidence,rootfd)
+            files[0].write_bytes(original); files[0].chmod(0o644)
+            self.code("evidence_failed",p.read_startup_evidence,rootfd)
+            files[0].chmod(0o600)
+            link=path.parent/"other"
+            os.link(files[0],link)
+            self.code("evidence_failed",p.read_startup_evidence,rootfd)
+            files[0].unlink(); files[0].symlink_to(link)
+            self.code("evidence_failed",p.read_startup_evidence,rootfd)
+            files[0].unlink()
+            self.code("evidence_failed",p.read_startup_evidence,rootfd)
+            # Intake names must not become valid output destinations.
+            self.code("evidence_failed",p.private_write,rootfd,p.STARTUP_EVIDENCE_NAMES[0],{})
+
+    def test_128_receipt_cannot_renew_original_records(self):
+        renewed=deepcopy(PROV)
+        for key in ("observed_at_utc","quiet_start_utc","quiet_end_utc"):
+            renewed["startup_receipt"][key]=(p.utc_timestamp(STARTUP[key],"provenance_mismatch")+timedelta(days=1)).isoformat()
+        renewed["startup_receipt_sha256"]=p.sha(renewed["startup_receipt"])
+        with patch.object(p,"utc_now",return_value=NOW+timedelta(days=1)):
+            Step126Tests.blocked_connections(self,renewed,"provenance_mismatch")
+        for mutation in (
+            lambda d:d.pop("startup_evidence_records"),
+            lambda d:d["startup_evidence_records"].pop("quiet"),
+            lambda d:d["startup_evidence_records"]["login"].update(has_login_event=0),
+            lambda d:d["startup_evidence_records"]["quiet"].update(quiet_window_confirmed=False),
+            lambda d:d["startup_evidence_records"]["login"].update(observed_at_utc=STARTUP["quiet_start_utc"]),
+            lambda d:d["startup_evidence_records"]["quiet"].update(unreviewed=PW),
+            lambda d:d["startup_evidence_records"].update(login=d["startup_evidence_records"]["quiet"]),
+            lambda d:d["startup_evidence_records"]["login"].update(database_oid=501)):
+            bad=deepcopy(PROV); mutation(bad)
+            Step126Tests.blocked_connections(self,bad,"provenance_mismatch")
+        # Even a newly hashed altered record cannot contradict the receipt.
+        bad=deepcopy(PROV); bad["startup_evidence_records"]["quiet"]["quiet_end_utc"]=STARTUP["observed_at_utc"]
+        bad["startup_receipt"]["quiet_window_evidence_sha256"]=p.sha(bad["startup_evidence_records"]["quiet"])
+        bad["startup_receipt_sha256"]=p.sha(bad["startup_receipt"])
+        Step126Tests.blocked_connections(self,bad,"provenance_mismatch")
+
+    def test_128_expiry_withholds_both_source_dispatches(self):
+        end=p.utc_timestamp(STARTUP["quiet_end_utc"],"provenance_mismatch")
+        original=p.query_metadata
+        for stage in ("structural","definition"):
+            for expiry in ("wall","monotonic"):
+                wall=Mock(return_value=NOW); mono=Mock(return_value=100.)
+                c=Fake()
+                def query(conn,key,**kw):
+                    self.assertNotEqual(key,"routines")
+                    result=original(conn,key,**kw)
+                    if key=="catalog_ids":
+                        if expiry=="wall": wall.return_value=end
+                        else: mono.return_value=100.+p.EVIDENCE_MAX_AGE_SECONDS
+                    return result
+                with patch.object(p,"utc_now",wall),patch.object(p.time,"monotonic",mono),patch.object(p,"query_metadata",side_effect=query):
+                    r=p.session_work("collect",TAG,PW,"/ca",FP,-1,None,Mock(),stage,PROV,
+                        approved_digest=p.inventory_digest(c.data),approved=True,connector=lambda *a:c)
+                self.assertEqual(r["failure"],"evidence_expired")
+                self.assertTrue(r["rollback_ack_idle"] and r["closed"])
+                self.assertNotIn(p.QUERIES["routines"].sql,[q for q,_ in c.calls])
+                self.no_definition(c)
+        # A valid definition gate is not a license to dispatch after expiry.
+        for expiry in ("wall","monotonic"):
+            wall=Mock(return_value=NOW); mono=Mock(return_value=200.); c=Fake()
+            approve=p.approve_definition
+            def gate(*args):
+                value=approve(*args)
+                if expiry=="wall": wall.return_value=end
+                else: mono.return_value=200.+p.EVIDENCE_MAX_AGE_SECONDS
+                return value
+            with patch.object(p,"utc_now",wall),patch.object(p.time,"monotonic",mono),patch.object(p,"approve_definition",side_effect=gate):
+                r=p.session_work("collect",TAG,PW,"/ca",FP,-1,None,Mock(),"definition",PROV,
+                    approved_digest=p.inventory_digest(c.data),approved=True,connector=lambda *a:c)
+            self.assertEqual(r["failure"],"evidence_expired")
+            self.assertTrue(r["rollback_ack_idle"] and r["closed"]); self.no_definition(c)
+
+    def test_128_original_monotonic_deadline_survives_worker_handoff(self):
+        wall=Mock(return_value=NOW); mono=Mock(return_value=100.)
+        @p.freshness_context
+        def anchor():
+            p.require_profile(PROV)
+            return p._FRESHNESS.get()[0]
+        with patch.object(p,"utc_now",wall),patch.object(p.time,"monotonic",mono):
+            guard=anchor()
+            mono.return_value=guard.deadline+1
+            with patch.object(p,"receive_folder",return_value=123),patch.object(p,"check_dir"), \
+                 patch.object(p,"receive",return_value={"kind":"start"}),patch.object(p,"session_work") as session, \
+                 patch.object(p,"send") as send,patch.object(p.os,"close") as close:
+                p.worker(Mock(),"collect",TAG,PW,"/ca",FP,None,"structural",PROV,None,False,guard)
+            session.assert_not_called(); self.assertEqual(close.call_args_list.count(unittest.mock.call(123)),1)
+            self.assertEqual(send.call_args.args[1]["value"]["failure"],"evidence_expired")
+            self.assertNotIn(PW,str(send.call_args.args[1]))
+        # Parent phase boundaries cannot silently take a fresh clock anchor.
+        with private_folder() as (fd,path,_):
+            mono.return_value=100.
+            def supervisor(phase,*args):
+                self.assertEqual(phase,"collect")
+                value=make_phase("collect",TAG,fd)
+                mono.return_value=100.+p.EVIDENCE_MAX_AGE_SECONDS
+                return value
+            sup=Mock(side_effect=supervisor); receipt=Mock()
+            with patch.object(p,"utc_now",wall),patch.object(p.time,"monotonic",mono):
+                self.assertFalse(p.execute_collection(PW,"/ca",FP,fd,TAG,"structural",PROV,
+                    supervisor=sup,evidence=fake_evidence,receipt_sink=receipt))
+            self.assertEqual(sup.call_count,1); receipt.assert_not_called()
+            self.assertIn("evidence_expired",json.loads((path/"status.json").read_text())["failure_categories"])
+
+    def test_128_event_catalog_anchors_and_scoped_edges(self):
+        def item(d,key,oid): return next(x for x in d[key] if x["oid"]==oid)
+        def owner(d):
+            item(d,"routine_catalog",18001)["owner"]=16020
+        def duplicate_extension(d):
+            add_dep(d,"pg_event_trigger",18000,"pg_extension",16389,"e")
+            d["dependencies"].append(dict(d["dependencies"][-1]))
+        def duplicate_handler(d):
+            d["dependencies"].append(dict(next(x for x in d["dependencies"] if
+                x["class"]==p.CATALOG_OIDS["pg_language"] and x["kind"]=="n")))
+        changes=(
+            lambda d:item(d,"types",3838).update(typmodin=2292),
+            lambda d:item(d,"types",3838).update(typmodout=2293),
+            lambda d:item(d,"types",2275).update(receive=0),
+            lambda d:item(d,"routine_catalog",2501).update(volatility="i"),
+            lambda d:item(d,"routine_catalog",2246).update(args="20"),
+            lambda d:item(d,"languages",12).update(handler=13),
+            lambda d:item(d,"languages",12).update(validator=0),
+            lambda d:item(d,"namespaces",11).update(owner=1),
+            lambda d:item(d,"languages",16390).update(trusted=False),
+            lambda d:item(d,"routine_catalog",18001).update(support=13),
+            lambda d:item(d,"routine_catalog",18001).update(has_sql_body=True),
+            lambda d:item(d,"routine_catalog",16391).update(standard_plpgsql_symbol=False),
+            owner,duplicate_extension,duplicate_handler,
+            lambda d:add_dep(d,"pg_proc",18001,"pg_namespace",2200,"n"),
+            lambda d:d["dependencies"].remove(next(x for x in d["dependencies"] if x["object"]==18001 and x["refclass"]==p.CATALOG_OIDS["pg_language"])),
+            lambda d:item(d,"routine_catalog",18001).update(language="sql",language_oid=14),
+        )
+        for case,change in enumerate(changes):
+            with self.subTest(case=case):
+                d=self.event_fixture(); change(d); recount(d)
+                for stage in ("structural","definition"):
+                    c=Fake(data=d)
+                    r=p.session_work("collect",TAG,PW,"/ca",FP,-1,None,Mock(),stage,PROV,
+                        approved_digest=p.inventory_digest(d),approved=True,connector=lambda *a:c)
+                    self.assertEqual(r["failure"],"startup_unproven")
+                    self.assertTrue(r["rollback_ack_idle"] and r["closed"])
+                    self.assertNotIn(p.QUERIES["routines"].sql,[q for q,_ in c.calls]); self.no_definition(c)
+                c=Fake(data=d,tag=TAG+"-verify",pid=118)
+                self.code("startup_unproven",p.verify_absence,c,TAG,(117,STAMP,TAG),prov=PROV)
+                self.assertNotIn(p.ABSENT,[q for q,_ in c.calls]); self.assertEqual(c.calls[-1][0],p.ROLLBACK)
+        # An unpinned event-function owner has exactly the expected edge;
+        # an independently resolved single extension membership is allowed.
+        d=self.event_fixture(); owner(d)
+        d["shared_dependencies"].append(record("shared_dependencies",database=500,
+            **{"class":p.CATALOG_OIDS["pg_proc"],"object":18001,"refclass":p.CATALOG_OIDS["pg_authid"],
+               "refobject":16020,"kind":"o"}))
+        add_dep(d,"pg_event_trigger",18000,"pg_extension",16389,"e")
+        p.review_event_trigger_functions(recount(d))
+        c=Fake(data=d,tag=TAG+"-verify",pid=118)
+        p.verify_absence(c,TAG,(117,STAMP,TAG),prov=PROV)
+        self.assertNotIn(p.QUERIES["routines"].sql,[q for q,_ in c.calls]); self.no_definition(c)
+
+    def test_128_empty_event_inventory_requires_independent_edge_checks(self):
+        c=Fake(tag=TAG+"-verify",pid=118)
+        p.verify_absence(c,TAG,(117,STAMP,TAG),prov=PROV)
+        sqls=[q for q,_ in c.calls]
+        for key in p.EVENT_EDGE_KEYS: self.assertIn(p.QUERIES[key].sql,sqls)
+        for key in p.EVENT_DECLARATION_KEYS: self.assertNotIn(p.QUERIES[key].sql,sqls)
+        self.assertIn(p.ABSENT,sqls)
+        for case in ("dependency","reverse_dependency","shared_dependency","count","shared_count","catalog"):
+            d=fixture()
+            if case=="dependency":
+                add_dep(d,"pg_event_trigger",18000,"pg_proc",18001,"n"); recount(d)
+            elif case=="reverse_dependency":
+                add_dep(d,"pg_proc",18001,"pg_event_trigger",18000,"n"); recount(d)
+            elif case=="shared_dependency":
+                d["shared_dependencies"].append(record("shared_dependencies",database=500,
+                    **{"class":p.CATALOG_OIDS["pg_event_trigger"],"object":18000,
+                       "refclass":p.CATALOG_OIDS["pg_authid"],"refobject":16020,"kind":"o"})); recount(d)
+            elif case=="count": d["graph_counts"][0]["dependencies"]+=1
+            elif case=="shared_count": d["graph_counts"][0]["shared_dependencies"]+=1
+            else: next(x for x in d["catalog_ids"] if x["name"]=="pg_event_trigger")["oid"]=99999
+            code="startup_unproven" if case in ("dependency","reverse_dependency","shared_dependency") else "dependency_unresolved"
+            c=Fake(data=d,tag=TAG+"-verify",pid=118)
+            self.code(code,p.verify_absence,c,TAG,(117,STAMP,TAG),prov=PROV)
+            self.assertNotIn(p.ABSENT,[q for q,_ in c.calls])
+            self.assertEqual(c.calls[-1][0],p.ROLLBACK)
+            self.no_definition(c)
 
 if __name__=="__main__": unittest.main()

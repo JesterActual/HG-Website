@@ -28,6 +28,8 @@ import warnings
 
 from dataclasses import dataclass
 from contextlib import contextmanager
+from contextvars import ContextVar
+from functools import wraps
 from types import MappingProxyType
 
 RPC_SIGNATURE = "public.hg_admin_change_authorization(uuid,text,text,text,text,bigint,text)"
@@ -77,7 +79,7 @@ def spec(sql, fields, minimum=0, maximum=2048, key_count=1, *, duplicate_full_ro
 
 # Exact candidate profile; the managed build-to-number mapping requires
 # independent operator review. No range, auto-discovery or PG16 fallback.
-SERVER_PROFILE = "postgresql-17.12-linux-amd64-v2"
+SERVER_PROFILE = "postgresql-17.12-linux-amd64-v3"
 SERVER_VERSION = 170012
 REPORTED_PROVIDER_VERSION = "17.12.0.002"
 MAINTAIN_ROLE_OID = 6337
@@ -524,7 +526,7 @@ MAX_PACKET = 4096
 MAX_FIELD_BYTES = 128 * 1024
 MAX_EVIDENCE_BYTES = 32 * 1024 * 1024
 HEX = re.compile(r"[0-9a-f]{64}")
-TAG = re.compile(r"hg-preflight126-[0-9a-f]{32}(?:-verify)?")
+TAG = re.compile(r"hg-preflight128-[0-9a-f]{32}(?:-verify)?")
 CODES = frozenset({
     "approval_required", "unsafe_environment", "runtime_mismatch", "ca_invalid",
     "connection_failed", "connection_mismatch", "state_mismatch", "settings_mismatch",
@@ -649,11 +651,13 @@ def one(conn, sql, state, params=None):
     require((sql == ABSENT and isinstance(params,tuple) and len(params)==3)
             or (sql != ABSENT and params is None), "query_not_allowed")
     require_state(conn,state)
+    check_freshness()
     try:
         cur = conn.execute(sql) if params is None else conn.execute(sql,params)
         rows = cur.fetchmany(2)
     except Exception as exc:
         raise QueryIssue("query_failed", "control_query", safe_sqlstate(exc)) from None
+    check_freshness()
     require_state(conn,state)
     require(isinstance(rows,(list,tuple)) and len(rows)==1
             and isinstance(rows[0],(list,tuple)), "result_invalid")
@@ -678,6 +682,21 @@ def session_limits(verify=False):
     return ("1s","500ms","3s","4s") if verify else ("35s","3s","45s","48s")
 
 
+_FRESHNESS=ContextVar("preflight_freshness",default=None)
+
+
+def freshness_context(fn):
+    @wraps(fn)
+    def guarded(*args,**kwargs):
+        if _FRESHNESS.get() is not None:
+            return fn(*args,**kwargs)
+        token=_FRESHNESS.set([None])
+        try: return fn(*args,**kwargs)
+        finally: _FRESHNESS.reset(token)
+    return guarded
+
+
+@freshness_context
 def connect(tag, password, ca, ca_sha, prov):
     require_profile(prov)
     require(ca_sha==prov["ca_sha256"],"provenance_mismatch")
@@ -728,6 +747,7 @@ def check_tx_settings(conn, *, verify=False):
 
 def start_readonly(conn, *, verify=False):
     require_state(conn,0)
+    check_freshness()
     try:
         cur=conn.execute(BEGIN)
     except Exception:
@@ -790,13 +810,16 @@ def query_metadata(conn,key,*,definition_gate=None,verify=False):
     require_state(conn,2)
     check_tx_settings(conn,verify=verify)
     q=registry[key]
+    check_freshness()
     try:
         rows=conn.execute(q.sql).fetchmany(q.maximum+1)
     except Exception as exc:
         raise QueryIssue("query_failed", "catalog_query", safe_sqlstate(exc)) from None
     require_state(conn,2)
     check_tx_settings(conn,verify=verify)
-    return validated_rows(rows,q)
+    result=validated_rows(rows,q)
+    check_freshness()
+    return result
 
 REQUIRED_COLUMNS = {
     "auth.users": "id aud role email email_confirmed_at created_at updated_at",
@@ -1772,8 +1795,9 @@ def review_startup_inventory(data, prov=None):
 
 
 # Only bounded structural catalogs; no user routine text or deparser.
-EVENT_RECONCILIATION_KEYS = ("types","routine_catalog","namespaces","languages",
-                             "dependencies","shared_dependencies","extensions","catalog_ids")
+EVENT_EDGE_KEYS = ("dependencies","shared_dependencies","catalog_ids")
+EVENT_DECLARATION_KEYS = ("types","routine_catalog","namespaces","languages","extensions")
+EVENT_RECONCILIATION_KEYS = EVENT_DECLARATION_KEYS+EVENT_EDGE_KEYS
 
 
 def review_event_trigger_functions(data):
@@ -1781,41 +1805,83 @@ def review_event_trigger_functions(data):
     event_class=CATALOG_OIDS["pg_event_trigger"]
     ids={x["oid"] for x in events}
     require(all(x["object"] in ids for x in data["dependencies"]+data["shared_dependencies"]
-                if x["class"]==event_class),"startup_unproven")
+                if x["class"]==event_class)
+            and all(x["refobject"] in ids for x in data["dependencies"] if x["refclass"]==event_class)
+            and not any(x["refclass"]==event_class for x in data["shared_dependencies"]),
+            "startup_unproven")
+    counts=data["graph_counts"][0]
+    require(all(counts[k]==len(data[k]) for k in EVENT_EDGE_KEYS if k!="catalog_ids"),
+            "dependency_unresolved")
+    require({x["name"]:x["oid"] for x in data["catalog_ids"]}==CATALOG_OIDS,
+            "dependency_unresolved")
     if not events:
         return
-    counts=data["graph_counts"][0]
-    require(all(counts[k]==len(data[k]) for k in EVENT_RECONCILIATION_KEYS if k!="catalog_ids"),
-            "startup_unproven")
-    require({x["name"]:x["oid"] for x in data["catalog_ids"]}==CATALOG_OIDS,
-            "startup_unproven")
+    require(all(counts[k]==len(data[k]) for k in EVENT_DECLARATION_KEYS),"startup_unproven")
     roles={x["oid"] for x in data["roles"]}
     routines={x["oid"]:x for x in data["routine_catalog"]}
     namespaces={x["oid"]:x for x in data["namespaces"]}
     languages={x["oid"]:x for x in data["languages"]}
     types={x["oid"]:x for x in data["types"]}
-    extensions={x["oid"] for x in data["extensions"]}
-    t=types.get(EVENT_TRIGGER_TYPE_OID,{})
-    require(tuple(t.get(k) for k in ("schema","name","namespace","owner","kind","category",
-            "defined","length","byval","input","output","receive","send","base","element","relation","collation"))
-            ==("pg_catalog","event_trigger",11,10,"p","P",True,"4",True,3594,3595,0,0,0,0,0,0)
-            and t.get("defined") is True and t.get("byval") is True
-            and namespaces.get(11,{}).get("name")=="pg_catalog" and 10 in roles
-            and exact_routine(routines.get(3594,{}),name="event_trigger_in",language="internal",
-                language_oid=12,return_oid=EVENT_TRIGGER_TYPE_OID,args="2275",strict=False,
-                volatility="i",parallel="s",owner=10)
-            and exact_routine(routines.get(3595,{}),name="event_trigger_out",language="internal",
-                language_oid=12,return_oid=2275,args=str(EVENT_TRIGGER_TYPE_OID),strict=True,
-                volatility="i",parallel="s",owner=10)
-            and all(routines[x].get("internal_source")==routines[x].get("name")
-                    and routines[x].get("has_binary") is False for x in (3594,3595))
-            and languages.get(12,{}).get("name")=="internal","startup_unproven")
+    extensions={x["oid"]:x for x in data["extensions"]}
+    require(namespaces.get(11,{}).get("name")=="pg_catalog"
+            and namespaces[11]["owner"]==10 and 10 in roles
+            and tuple(languages.get(12,{}).get(k) for k in
+                ("name","procedural","trusted","handler","inline","owner","validator"))
+                ==("internal",False,False,0,0,10,2246),"startup_unproven")
+    for oid,name,length,byval,inp,out,recv,send in (
+            (EVENT_TRIGGER_TYPE_OID,"event_trigger","4",True,3594,3595,0,0),
+            (2275,"cstring","-2",False,2292,2293,2500,2501)):
+        t=types.get(oid,{})
+        require(tuple(t.get(k) for k in ("schema","name","namespace","owner","kind","category",
+                "defined","length","byval","input","output","receive","send","base","element",
+                "relation","collation","typmodin","typmodout","raw_default","default"))
+                ==("pg_catalog",name,11,10,"p","P",True,length,byval,inp,out,recv,send,0,0,0,0,0,0,None,None),
+                "startup_unproven")
+        for rid,symbol,ret,arg,strict in (
+                (inp,name+"_in",oid,2275,oid==2275),(out,name+"_out",2275,oid,True),
+                (recv,name+"_recv",oid,2281,True),(send,name+"_send",17,oid,True)):
+            if not rid: continue
+            r=routines.get(rid,{})
+            require(exact_routine(r,name=symbol,language="internal",language_oid=12,
+                    return_oid=ret,args=str(arg),strict=strict,volatility="s" if rid in (2500,2501) else "i",parallel="s",owner=10)
+                    and r.get("internal_source")==symbol and r.get("has_binary") is False
+                    and r.get("standard_plpgsql_symbol") is None,"startup_unproven")
+    validator=routines.get(2246,{})
+    require(exact_routine(validator,name="fmgr_internal_validator",language="internal",language_oid=12,
+            return_oid=2278,args="26",strict=True,volatility="s",parallel="s",owner=10)
+            and validator.get("internal_source")=="fmgr_internal_validator"
+            and validator.get("has_binary") is False and validator.get("standard_plpgsql_symbol") is None,
+            "startup_unproven")
     function_class=CATALOG_OIDS["pg_proc"]
     require(len({x["oid"] for x in events})==len(events)
             and len({x["name"] for x in events})==len(events),"startup_unproven")
+    def extension_edge(x):
+        e=extensions.get(x["refobject"],{})
+        return (x["sub"]==x["refsub"]==0 and x["refclass"]==CATALOG_OIDS["pg_extension"]
+                and x["kind"] in ("e","x") and x["refobject"]>=FIRST_UNPINNED_OID
+                and bool(e.get("name")) and bool(e.get("version")) and e.get("owner") in roles
+                and e.get("namespace") in namespaces
+                and namespaces[e["namespace"]]["name"]==e.get("schema"))
+    def scoped_edges(cl,obj,required):
+        edges=[x for x in data["dependencies"] if x["class"]==cl and x["object"]==obj]
+        require(len({tuple(sorted(x.items())) for x in edges})==len(edges)
+                and all(x in edges for x in required)
+                and all(x in required or extension_edge(x) for x in edges)
+                and sum(x["kind"]=="e" for x in edges)<=1,"startup_unproven")
+    def scoped_shared(cl,obj,owner,*,acl=False):
+        shared=[x for x in data["shared_dependencies"] if x["class"]==cl and x["object"]==obj]
+        expected={"database":data["database"][0]["oid"],"class":cl,"object":obj,
+                "sub":0,"refclass":CATALOG_OIDS["pg_authid"],"refobject":owner,"kind":"o"}
+        require([x for x in shared if x["kind"]=="o"]==([] if owner<FIRST_UNPINNED_OID else [expected])
+                and all(x==expected or (acl and x["kind"]=="a" and x["database"]==expected["database"]
+                    and x["sub"]==0 and x["refclass"]==expected["refclass"]
+                    and x["refobject"] in roles and x["refobject"]>=FIRST_UNPINNED_OID
+                    and x["refobject"]!=owner) for x in shared),"startup_unproven")
+    checked=set()
     for event in events:
         f=routines.get(event["function"],{})
-        require(event["oid"]>0 and f.get("oid")==event["function"] and f.get("owner") in roles
+        require(event["oid"]>=FIRST_UNPINNED_OID and event["function"]>=FIRST_UNPINNED_OID
+                and f.get("oid")==event["function"] and f.get("owner") in roles
                 and f.get("kind")=="f" and f.get("return_oid")==EVENT_TRIGGER_TYPE_OID
                 and f.get("nargs")==f.get("defaults")==f.get("variadic")==0 and f.get("args")==""
                 and f.get("set_return") is False and f.get("has_arg_defaults") is False
@@ -1826,20 +1892,43 @@ def review_event_trigger_functions(data):
                 and f.get("language_oid") in languages
                 and languages[f["language_oid"]]["name"]==f.get("language")
                 and languages[f["language_oid"]]["owner"] in roles,"startup_unproven")
-        edges=[x for x in data["dependencies"] if x["class"]==event_class and x["object"]==event["oid"]]
-        # A PostgreSQL-created event trigger has exactly one normal function
-        # edge; optional extension dependencies must resolve, not substitute it.
+        require(f["language"]=="plpgsql" and f["has_binary"] is False
+                and f["has_sql_body"] is False and f["support"]==0 and f["transforms"] is None
+                and f["volatility"] in ("i","s","v") and f["parallel"] in ("s","r","u")
+                and f["rows"]=="0",
+                "startup_unproven")
+        # Unsupported event-function languages and extra relationships HOLD;
+        # never infer that arbitrary handlers or expression deparsers are safe.
+        if f["oid"] not in checked:
+            lang=languages[f["language_oid"]]
+            require(lang["procedural"] is True and lang["trusted"] is True,"startup_unproven")
+            try:
+                verify_plpgsql_catalog({**data,"rpc":[{"language_oid":f["language_oid"]}]})
+            except Blocked:
+                raise Blocked("startup_unproven") from None
+            lang_class=CATALOG_OIDS["pg_language"]
+            handlers=(lang["handler"],lang["inline"],lang["validator"])
+            scoped_edges(lang_class,lang["oid"],[
+                {"class":lang_class,"object":lang["oid"],"sub":0,"refclass":function_class,
+                 "refobject":oid,"refsub":0,"kind":"n"} for oid in handlers])
+            scoped_shared(lang_class,lang["oid"],lang["owner"],acl=True)
+            for handler in handlers:
+                scoped_edges(function_class,handler,[])
+                scoped_shared(function_class,handler,routines[handler]["owner"],acl=True)
+            required=[]
+            for cl,obj in (("pg_namespace",f["namespace"]),("pg_language",f["language_oid"])):
+                # public namespace is not pinned despite its builtin OID.
+                if obj>=FIRST_UNPINNED_OID or (cl=="pg_namespace" and obj==2200):
+                    required.append({"class":function_class,"object":f["oid"],"sub":0,
+                        "refclass":CATALOG_OIDS[cl],"refobject":obj,"refsub":0,"kind":"n"})
+            scoped_edges(function_class,f["oid"],required)
+            scoped_shared(function_class,f["oid"],f["owner"],acl=True)
+            checked.add(f["oid"])
+        # Exactly one normal function edge, plus resolved unique extension edges.
         expected={"class":event_class,"object":event["oid"],"sub":0,"refclass":function_class,
                   "refobject":event["function"],"refsub":0,"kind":"n"}
-        require(edges.count(expected)==1 and all(x==expected or
-                (x["sub"]==x["refsub"]==0 and x["refclass"]==CATALOG_OIDS["pg_extension"]
-                 and x["refobject"] in extensions and x["kind"] in ("e","x")) for x in edges),
-                "startup_unproven")
-        shared=[x for x in data["shared_dependencies"] if x["class"]==event_class and x["object"]==event["oid"]]
-        # Ownership dependencies are omitted for pinned role OIDs.
-        owner_edge={"database":data["database"][0]["oid"],"class":event_class,"object":event["oid"],
-                    "sub":0,"refclass":CATALOG_OIDS["pg_authid"],"refobject":event["owner"],"kind":"o"}
-        require(shared==([] if event["owner"]<FIRST_UNPINNED_OID else [owner_edge]),"startup_unproven")
+        scoped_edges(event_class,event["oid"],[expected])
+        scoped_shared(event_class,event["oid"],event["owner"])
 
 
 def review_contract(data, prov=None):
@@ -2007,6 +2096,7 @@ def verify_definition_fingerprint(definition):
 STARTUP_KEYS=("roles","database","graph_counts","event_triggers","preload","subscriptions")
 
 
+@freshness_context
 def collect_catalogs(conn,*,prov,stage="structural",approved_digest=None,approved=False):
     require(stage in ("structural","definition"),"approval_required")
     require_profile(prov)
@@ -2016,7 +2106,9 @@ def collect_catalogs(conn,*,prov,stage="structural",approved_digest=None,approve
     for key in STRUCTURAL_QUERIES:
         if key=="routines":
             review_event_trigger_functions(data)
+        check_freshness()
         data[key]=query_metadata(conn,key)
+        check_freshness()
         total+=len(canon(data[key]))
         require(total<=MAX_EVIDENCE_BYTES-65536,"result_limit")
         if key=="server_version":
@@ -2031,14 +2123,18 @@ def collect_catalogs(conn,*,prov,stage="structural",approved_digest=None,approve
     definition=None
     if stage=="definition":
         gate=DefinitionGate(approve_definition(data,approved_digest,approved),id(conn))
+        check_freshness()
         definition=query_metadata(conn,"rpc_definition",definition_gate=gate)[0]
+        check_freshness()
         require(definition["oid"]==data["rpc"][0]["oid"] and bool(HEX.fullmatch(definition["fingerprint"]))
                 and definition["owner"]==data["rpc"][0]["owner_oid"] and definition["config"]==data["rpc"][0]["config"]
                 and definition["acl"]==data["rpc"][0]["raw_acl"],"rpc_mismatch")
         verify_definition_fingerprint(definition)
+    check_freshness()
     return {"catalogs":data,"analysis":analysis,"inventory_sha256":inventory_digest(data),
             "definition":definition}
 
+@freshness_context
 def verify_absence(conn,tag,identity,*,prov,clock=time.monotonic,sleep=time.sleep):
     # Every observation is fresh, read-only, with a dedicated 1s statement
     # timeout and 500ms lock timeout. Never accept tag-only absence.
@@ -2053,11 +2149,15 @@ def verify_absence(conn,tag,identity,*,prov,clock=time.monotonic,sleep=time.slee
             require(clock()<deadline,"deadline_exceeded")
             # A fresh verifier uses the same independent reviewed startup
             # baseline, but only bounded metadata and exact absence controls.
-            startup={k:query_metadata(conn,k,verify=True) for k in STARTUP_KEYS}
+            startup={}
+            for key in STARTUP_KEYS:
+                check_freshness()
+                startup[key]=query_metadata(conn,key,verify=True)
             review_startup_inventory(startup,prov)
-            if startup["event_triggers"]:
-                startup.update({k:query_metadata(conn,k,verify=True) for k in EVENT_RECONCILIATION_KEYS})
-                review_event_trigger_functions(startup)
+            for key in EVENT_EDGE_KEYS+(EVENT_DECLARATION_KEYS if startup["event_triggers"] else ()):
+                check_freshness()
+                startup[key]=query_metadata(conn,key,verify=True)
+            review_event_trigger_functions(startup)
             require_profile(prov)
             row=one(conn,ABSENT,2,(tag,pid,stamp))
             check_tx_settings(conn,verify=True)
@@ -2086,8 +2186,10 @@ def verify_absence(conn,tag,identity,*,prov,clock=time.monotonic,sleep=time.slee
 # required; filesystem type is not an attestation of underlying storage.
 DIR_FLAGS=os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW|os.O_CLOEXEC
 LOCAL_FS=frozenset((0xEF53,0x58465342,0x9123683E,0x794C7630,0x01021994))
-RUN_ID=re.compile(r"hg-preflight126-[0-9a-f]{32}")
+RUN_ID=re.compile(r"hg-preflight128-[0-9a-f]{32}")
 EVIDENCE_NAMES=frozenset(("metadata.private.json","status.json"))
+STARTUP_EVIDENCE_NAMES=("login_event_evidence.json","quiet_window_evidence.json")
+MAX_STARTUP_EVIDENCE_BYTES=4096
 BASE_IMAGE="sha256:139b4d7d7a59d354cc889099e972f4b3e1652b71ee03209024e74c76660d8ac7"
 SQL_ARTIFACT_SHA="e9bb20ac49221123c344321bf2634936ac9135b93ed023b1e4b866ec717921f6"
 GIT_SHA=re.compile(r"[0-9a-f]{40}")
@@ -2196,20 +2298,39 @@ def private_write(fd,name,payload):
 
 def private_read(fd,name):
     try:
-        require(name in EVIDENCE_NAMES,"evidence_failed")
+        require(name in EVIDENCE_NAMES or name in STARTUP_EVIDENCE_NAMES,"evidence_failed")
+        limit=MAX_STARTUP_EVIDENCE_BYTES if name in STARTUP_EVIDENCE_NAMES else MAX_EVIDENCE_BYTES
         check_dir(fd,private=True)
         with owned_regular_fd(name,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK|os.O_CLOEXEC,dir_fd=fd) as filefd:
             st=os.fstat(filefd)
             require(stat.S_ISREG(st.st_mode) and st.st_uid==os.geteuid()
                     and stat.S_IMODE(st.st_mode)==0o600 and st.st_nlink==1
-                    and 0<st.st_size<=MAX_EVIDENCE_BYTES,"evidence_failed")
-            raw=read_bounded_fd(filefd,MAX_EVIDENCE_BYTES)
+                    and 0<st.st_size<=limit,"evidence_failed")
+            raw=read_bounded_fd(filefd,limit)
             after=os.fstat(filefd)
-            require(len(raw)==st.st_size and (st.st_size,st.st_mtime_ns,st.st_ctime_ns)==
-                    (after.st_size,after.st_mtime_ns,after.st_ctime_ns),"evidence_failed")
+            require(len(raw)==st.st_size and
+                    all(getattr(st,k)==getattr(after,k) for k in
+                        ("st_size","st_mtime_ns","st_ctime_ns","st_mode","st_uid","st_nlink","st_dev","st_ino")),
+                    "evidence_failed")
         return raw
     except Blocked: raise
     except BaseException as exc: raise Blocked(evidence_failure_code(exc)) from None
+
+def read_startup_evidence(fd):
+    # Canonical, bounded, protected records supplied by the independent
+    # reviewer, never produced from a live collector observation.
+    records={}
+    for name,kind in zip(STARTUP_EVIDENCE_NAMES,("login","quiet")):
+        raw=private_read(fd,name)
+        try:
+            record=json.loads(raw)
+            require(type(record) is dict and canon(record)==raw,"provenance_mismatch")
+        except Blocked: raise
+        except (ValueError,TypeError,OverflowError):
+            raise Blocked("provenance_mismatch") from None
+        records[kind]=record
+    return records
+
 
 def read_private_digest(fd,name="metadata.private.json"):
     return hashlib.sha256(private_read(fd,name)).hexdigest()
@@ -2255,6 +2376,44 @@ def startup_receipt_payload(commit,source_sha,image_digest,ca_sha,server_baselin
             "observed_at_utc":observed_at,"quiet_start_utc":quiet_start,"quiet_end_utc":quiet_end}
 
 
+# Transient clock state is intentionally excluded from durable provenance.
+# Linux monotonic time is shared across the parent and spawned workers.
+@dataclass(frozen=True)
+class Freshness:
+    receipt_sha: str
+    observed: datetime
+    start: datetime
+    end: datetime
+    wall_anchor: datetime
+    mono_anchor: float
+    deadline: float
+
+
+def check_freshness(*,minimum_remaining=0,now=None):
+    scope=_FRESHNESS.get()
+    if scope is None or scope[0] is None:
+        return  # Pure offline checks do not initiate a connection.
+    guard=scope[0]
+    now=utc_now() if now is None else now
+    mono=time.monotonic()
+    require(guard.observed<=now<guard.end and now>=guard.wall_anchor
+            and mono>=guard.mono_anchor and mono<guard.deadline
+            and guard.end-now>=timedelta(seconds=minimum_remaining)
+            and guard.deadline-mono>=minimum_remaining,"evidence_expired")
+
+
+def startup_evidence_record(receipt,kind):
+    require(kind in ("login","quiet"),"provenance_mismatch")
+    # Exact canonical schema, including timestamps. Hashes of these bytes
+    # must have been approved independently of this invocation.
+    record={k:v for k,v in receipt.items() if k not in
+            ("login_flag_evidence_sha256","quiet_window_evidence_sha256","has_login_event")}
+    record["kind"]="login_event_flag" if kind=="login" else "quiet_window"
+    if kind=="login": record["has_login_event"]=False
+    else: record["quiet_window_confirmed"]=True
+    return record
+
+
 def validate_startup_receipt(prov,*,minimum_remaining=0):
     receipt=prov.get("startup_receipt")
     digest=prov.get("startup_receipt_sha256")
@@ -2278,10 +2437,25 @@ def validate_startup_receipt(prov,*,minimum_remaining=0):
     observed=utc_timestamp(receipt["observed_at_utc"],"provenance_mismatch")
     start=utc_timestamp(receipt["quiet_start_utc"],"provenance_mismatch")
     end=utc_timestamp(receipt["quiet_end_utc"],"provenance_mismatch")
+    mono=time.monotonic()
     now=utc_now()
     require(start<=observed<=now<end and end-start<=timedelta(seconds=EVIDENCE_MAX_AGE_SECONDS)
             and now-observed<timedelta(seconds=EVIDENCE_MAX_AGE_SECONDS)
             and end-now>=timedelta(seconds=minimum_remaining),"evidence_expired")
+    records=prov.get("startup_evidence_records")
+    require(type(records) is dict and set(records)=={"login","quiet"},"provenance_mismatch")
+    for kind,field in (("login","login_flag_evidence_sha256"),("quiet","quiet_window_evidence_sha256")):
+        record=records[kind]
+        require(type(record) is dict and all(type(k) is str and type(v) in (str,int,bool) for k,v in record.items())
+                and canon(record)==canon(startup_evidence_record(receipt,kind))
+                and sha(record)==receipt[field],"provenance_mismatch")
+    scope=_FRESHNESS.get()
+    if scope is not None:
+        if scope[0] is None:
+            scope[0]=Freshness(digest,observed,start,end,now,mono,
+                mono+min((end-now).total_seconds(), EVIDENCE_MAX_AGE_SECONDS-(now-observed).total_seconds()))
+        require(scope[0].receipt_sha==digest,"provenance_mismatch")
+        check_freshness(minimum_remaining=minimum_remaining,now=now)
     return start,observed,end
 
 
@@ -2311,7 +2485,7 @@ def require_profile(prov,*,minimum_remaining=0):
 
 def provenance(commit,source_sha,image_digest,ca_sha,server_version,server_baseline_sha,*,
                reported_provider_version,provider_mapping_reviewed,startup_hooks_reviewed,
-               replication_collation_reviewed,locale_sha,preload_sha,startup_receipt,startup_receipt_sha):
+               replication_collation_reviewed,locale_sha,preload_sha,startup_receipt,startup_receipt_sha,startup_evidence_records):
     require(type(commit) is str and bool(GIT_SHA.fullmatch(commit))
             and type(source_sha) is str and bool(HEX.fullmatch(source_sha))
             and source_digest()==source_sha and type(image_digest) is str
@@ -2327,6 +2501,7 @@ def provenance(commit,source_sha,image_digest,ca_sha,server_version,server_basel
             "replication_collation_baseline_reviewed":replication_collation_reviewed,
             "reviewed_locale_sha256":locale_sha,"reviewed_preload_sha256":preload_sha,
             "startup_receipt":startup_receipt,"startup_receipt_sha256":startup_receipt_sha,
+            "startup_evidence_records":startup_evidence_records,
             "authorization_sql_sha256":SQL_ARTIFACT_SHA,"runtime_lock_sha256":LOCK_SHA,
             "pinned_base_image":BASE_IMAGE,"operator_reviewed_runtime_image":image_digest,
             "ca_sha256":ca_sha,"reviewed_server_version":server_version,
@@ -2513,6 +2688,7 @@ def report_template():
             "rollback_ack_idle":False,"closed":False,"absence_observed":False,
             "failure":None,"cleanup_failures":[],"value":None,"inventory_sha256":None}
 
+@freshness_context
 def session_work(phase,tag,password,ca,ca_sha,folderfd,identity,notify,stage,prov,
                  approved_digest=None,approved=False,*,connector=connect):
     # Only in-memory unit tests substitute connector.
@@ -2528,6 +2704,7 @@ def session_work(phase,tag,password,ca,ca_sha,folderfd,identity,notify,stage,pro
         require_profile(prov,minimum_remaining=VERIFY_RESERVE_SECONDS if phase=="verify" else COLLECT_RESERVE_SECONDS)
         conn=connector(active_tag,password,ca,ca_sha,prov)
         report["connected"]=True
+        check_freshness()
         version=check_connection(conn,active_tag)
         require(version==prov.get("reviewed_server_version"),"unsupported_server")
         backend=read_identity(conn,active_tag)
@@ -2535,6 +2712,7 @@ def session_work(phase,tag,password,ca,ca_sha,folderfd,identity,notify,stage,pro
             require(distinct_backends(identity,backend,tag),"identity_invalid")
         report["trusted_identity"]=True
         notify(backend)
+        check_freshness()
         if phase=="collect":
             report["transaction_attempted"]=True
             start_readonly(conn)
@@ -2575,6 +2753,7 @@ def session_work(phase,tag,password,ca,ca_sha,folderfd,identity,notify,stage,pro
                           "collector_rollback_ack_idle":True,"collector_closed":True},
                           **payload}
                 report["value"]=private_write(folderfd,"metadata.private.json",metadata)
+                check_freshness()
             else:
                 report["value"]="backend_absent"
         except BaseException as exc:
@@ -2583,17 +2762,24 @@ def session_work(phase,tag,password,ca,ca_sha,folderfd,identity,notify,stage,pro
             report["value"]=report["inventory_sha256"]=None
     return report
 
-def worker(ch,phase,tag,password,ca,ca_sha,identity,stage,prov,approved_digest,approved):
+@freshness_context
+def worker(ch,phase,tag,password,ca,ca_sha,identity,stage,prov,approved_digest,approved,freshness=None):
     fd=None
     report=report_template()
     try:
+        if freshness is not None:
+            require(type(freshness) is Freshness,"provenance_mismatch")
+            _FRESHNESS.get()[0]=freshness
         fd=receive_folder(ch,time.monotonic()+HANDSHAKE_SECONDS)
         check_dir(fd,private=True)
         require(receive(ch,time.monotonic()+HANDSHAKE_SECONDS)=={"kind":"start"},"worker_protocol")
+        require(type(freshness) is Freshness,"provenance_mismatch")
+        require_profile(prov)
         def notify(backend):
             deadline=time.monotonic()+HANDSHAKE_SECONDS
             send(ch,{"kind":"identity","value":backend},deadline)
             require(receive(ch,deadline)=={"kind":"continue"},"worker_protocol")
+            check_freshness()
         report=session_work(phase,tag,password,ca,ca_sha,fd,identity,notify,stage,prov,approved_digest,approved)
     except BaseException as exc:
         report["failure"]=code_of(exc)
@@ -2702,6 +2888,7 @@ def phase_template():
     return {"start_sent":False,"identity":None,"continued":False,"worker_reaped":False,
             "normal_exit":False,"supervisor_failure":None,"supervisor_cleanup_failures":[],"report":None}
 
+@freshness_context
 def supervise(phase,tag,password,ca,ca_sha,folderfd,identity,stage,prov,approved_digest=None,approved=False,*,entry=worker):
     result=phase_template()
     require(phase in ("collect","verify") and bool(RUN_ID.fullmatch(tag)),"worker_protocol")
@@ -2715,7 +2902,7 @@ def supervise(phase,tag,password,ca,ca_sha,folderfd,identity,stage,prov,approved
         ctx=multiprocessing.get_context("spawn")
         parent,child=socket.socketpair(socket.AF_UNIX,socket.SOCK_SEQPACKET)
         proc=ctx.Process(target=entry,args=(child,phase,tag,password,ca,ca_sha,
-                                          identity,stage,prov,approved_digest,approved))
+                                          identity,stage,prov,approved_digest,approved,*((_FRESHNESS.get()[0],) if entry is worker else ())))
         proc.start(); launched=True; child.close()
         require(not STOP_REQUESTED,"operator_interrupted")
         send_folder(parent,folderfd,deadline)
@@ -2729,6 +2916,7 @@ def supervise(phase,tag,password,ca,ca_sha,folderfd,identity,stage,prov,approved
             if phase=="verify":
                 require(distinct_backends(identity,result["identity"],tag),"identity_invalid")
             require(not STOP_REQUESTED,"operator_interrupted")
+            check_freshness()
             send(parent,{"kind":"continue"},deadline); result["continued"]=True
             msg=receive(parent,deadline,interruptible=True)
         require(msg.get("kind")=="report" and set(msg)=={"kind","value"},"worker_protocol")
@@ -2736,6 +2924,7 @@ def supervise(phase,tag,password,ca,ca_sha,folderfd,identity,stage,prov,approved
         proc.join(min(STOP_GRACE,remaining(deadline)))
         require(not proc.is_alive() and proc.exitcode==0,"cleanup_uncertain")
         result["normal_exit"]=True
+        check_freshness()
     except BaseException as exc:
         result["supervisor_failure"]=("worker_timeout" if isinstance(exc,TimeoutError) else
             "worker_protocol" if isinstance(exc,(OSError,ValueError,TypeError,KeyError,AttributeError)) else code_of(exc))
@@ -2864,6 +3053,7 @@ def clean_phase(phase):
             and r is not None and r["trusted_identity"] and r["transaction_attempted"]
             and r["rollback_ack_idle"] and r["closed"])
 
+@freshness_context
 def execute_collection(password,ca,ca_sha,folderfd,tag,stage,prov,approved_digest=None,approved=False,
                        *,supervisor=supervise,evidence=bounded_evidence,receipt_sink=None):
     collected=phase_template()
@@ -2922,9 +3112,10 @@ def execute_collection(password,ca,ca_sha,folderfd,tag,stage,prov,approved_diges
         try:
             out=evidence(folderfd,"status",summary)
             require(type(out) is str and bool(HEX.fullmatch(out)),"evidence_failed")
-            if not STOP_REQUESTED and ok and receipt_sink is not None:
+            if ok:
                 require_profile(prov)
-                receipt_sink(out)
+                if not STOP_REQUESTED and receipt_sink is not None:
+                    receipt_sink(out)
         except BaseException as exc:
             # Preserve the original outcome even if final evidence cannot be
             # persisted. No exception text, paths, identifiers or metadata.
@@ -2962,6 +3153,7 @@ def preconnection_deadline(seconds):
             except BaseException: cleanup.append("cleanup_uncertain")
         if cleanup: raise_finalization(primary,cleanup)
 
+@freshness_context
 def main(argv=None):
     global STOP_REQUESTED
     class SafeParser(argparse.ArgumentParser):
@@ -3049,6 +3241,8 @@ def main(argv=None):
             check_environment(os.environ)
             check_runtime()
             ca=check_ca(args.ca_file,args.ca_sha256)
+            rootfd=bounded_open(args.evidence_root)
+            startup_records=read_startup_evidence(rootfd)
             startup_receipt=startup_receipt_payload(args.reviewed_commit,args.reviewed_source_sha256,
                 args.reviewed_runtime_image,args.ca_sha256,args.reviewed_server_baseline_sha256,
                 args.reviewed_locale_sha256,args.reviewed_preload_sha256,
@@ -3065,10 +3259,10 @@ def main(argv=None):
                             startup_hooks_reviewed=args.confirmed_no_login_event_or_startup_hooks,
                             replication_collation_reviewed=args.confirmed_replication_collation_baseline,
                             locale_sha=args.reviewed_locale_sha256,preload_sha=args.reviewed_preload_sha256,
-                            startup_receipt=startup_receipt,startup_receipt_sha=args.reviewed_startup_receipt_sha256)
+                            startup_receipt=startup_receipt,startup_receipt_sha=args.reviewed_startup_receipt_sha256,
+                            startup_evidence_records=startup_records)
         require(not STOP_REQUESTED,"operator_interrupted")
         require(sys.stdin.isatty() and sys.stderr.isatty(),"credentials_unavailable")
-        rootfd=bounded_open(args.evidence_root)
         if args.stage=="definition":
             fd=bounded_open(rootfd,args.approved_structural_run)
             prior_failure=None; prior_cleanup=[]
@@ -3086,7 +3280,8 @@ def main(argv=None):
                 "inventory_sha256":args.approved_inventory_sha256,"metadata_sha256":args.approved_metadata_sha256,
                 "status_sha256":args.approved_status_sha256,"operator_confirmed_prior_exit_and_safety":True}}
         require(not STOP_REQUESTED,"operator_interrupted")
-        run_id="hg-preflight126-"+uuid.uuid4().hex
+        require_profile(prov,minimum_remaining=COLLECT_RESERVE_SECONDS)
+        run_id="hg-preflight128-"+uuid.uuid4().hex
         folderfd=bounded_open(rootfd,run_id,create=True)
         # Fixed generated receipt only, no operator path or metadata.
         print("Private run receipt:",run_id,flush=True)
