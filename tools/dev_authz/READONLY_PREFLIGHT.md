@@ -353,3 +353,143 @@ managed DEV baseline reconciliation may live-readiness be reconsidered.
 No production access, Supabase connection, integration build/execution,
 authorization SQL, grants, administrative writes or PR merges under
 Step 50d.124.
+
+## Step 50d.126 — bounded preconnection evidence and early event catalog gate (2027-01-01)
+
+This candidate supersedes the Step 50d.124 profile for **PostgreSQL
+17.12 only**; the previous review record above is historical. No live
+collector, PostgreSQL server, container or integration harness was
+executed. The reviewed PG16 history and authorization artifact remain
+unchanged. The profile is now `postgresql-17.12-linux-amd64-v2` and new
+run IDs start with `hg-preflight126-`. Earlier receipts are not reusable.
+
+### F-125-01 — independent preconnection login-event evidence
+
+The previous broad startup confirmation is necessary but insufficient.
+Before requesting a password, starting a worker, or calling libpq, the
+operator must independently establish the **actual DEV database OID and
+an explicitly false PostgreSQL 17 database login-event catalog flag**
+(`dathasloginevt`), not infer absence from an enabled/disabled event
+list, a UI checkbox, a successful TLS connection or the collector's
+own postconnection observations. An authoritative existing independent
+record or separately authorized evidence source must bind that fact to
+the exact DEV project, direct endpoint, database, server version and
+quiet-window interval. Unknown, unverified, true, stale or conflicting
+information is HOLD; do not connect to obtain the missing evidence.
+A hash or an operator assertion alone does not establish authenticity.
+
+Retain the existing profile confirmations and exact immutable runtime,
+CA, baseline, locale and preload requirements. The additional mandatory
+receipt inputs for **each** staged run are:
+
+- `--reviewed-startup-database-oid` (positive unsigned PostgreSQL OID)
+- `--reviewed-login-event-flag false` (the literal false; no default)
+- `--reviewed-login-event-evidence-sha256` (independently reviewed record)
+- `--reviewed-quiet-window-evidence-sha256` (separate independently reviewed record)
+- `--reviewed-baseline-observed-at-utc`, `--reviewed-quiet-start-utc`,
+  `--reviewed-quiet-end-utc` (canonical ISO-8601 UTC, explicit +00:00)
+- `--reviewed-startup-receipt-sha256` (reviewed canonical envelope digest)
+
+Store the original independent evidence and reviewed envelope privately,
+outside the repository. The envelope schema is the fixed pure
+`startup_receipt_payload` constructor; hash its canonical JSON bytes
+(`canon`: sorted keys, no insignificant whitespace, UTF-8). Its fields
+are project, direct_host, database, database_oid, server_profile,
+server_version, provider_version, reviewed_commit, source_sha256,
+query_inventory_sha256, runtime_image, ca_sha256, server_baseline_sha256,
+locale_sha256, preload_sha256, has_login_event (JSON boolean false),
+login_flag_evidence_sha256, quiet_window_evidence_sha256, observed_at_utc,
+quiet_start_utc and quiet_end_utc. The two evidence digests must differ.
+Compute and independently review the receipt offline; never fabricate
+it or substitute current collector results. The digest binds the
+arguments to the independently reviewed envelope, not to a signed
+provider attestation. Keep evidence records and any endpoint data
+private; only sanitized categories/receipt digests appear publicly.
+No real DEV receipt is approved or established by these changes.
+
+### F-125-02 — bounded freshness and approval consistency
+
+Require trusted UTC time and independently verified quiet-window
+continuity. The interval must contain the observation and current time;
+it may not exceed 3,600 seconds, accept future observations, accept an
+expired endpoint, or extend an old observation. No clock-skew allowance.
+Both evidence sources must support the same actual quiet window; any
+change to the reviewed server, endpoint, login flag, runtime, CA, roles,
+settings or quiet-window assurance invalidates approval. The bound is a
+conservative operational limit, not a guarantee against concurrent
+server changes or host-clock manipulation. If review cannot be completed
+within it, HOLD and seek independent refreshed evidence and new approval.
+
+Reserve at least 88 seconds before collection and 33 seconds before
+independent verification, using the existing supervisor, evidence and
+stop bounds. Recheck before/after password entry, worker launch and
+START, immediately before the connector/libpq, at structural and
+verifier inventory checks, before finalized evidence and the terminal
+success receipt. Expiry never authorizes a new connection, retry or
+backend termination. Roll back/close an already-connected session and
+report HOLD if completion or independent absence cannot be proven
+within the approved interval. An actual exit 0 plus final receipt is
+still required; a previously persisted status alone is insufficient.
+Prior structural metadata and status timestamps must be ordered,
+no earlier than the independent observation, no later than current UTC
+and within the **same** unexpired receipt. Refreshing the receipt
+requires a new structural stage. This intentionally prevents using
+stale or mismatched evidence for a definition stage.
+
+### F-125-03 — early event-trigger declaration reconciliation
+
+Before the selected raw-source `routines` query, require early
+database/role/event/preload/subscription checks and reconcile the
+actual database OID and false login flag against the reviewed receipt.
+For each event trigger, the preceding structural catalogs independently
+resolve function identity, owner, namespace, language, exact no-argument
+non-set-returning `event_trigger` declaration, builtin type/I/O OIDs
+and symbols, matching normal dependency edge, any extension references,
+and applicable shared ownership dependency. Counts, orphan records,
+wrong function/return type/language/owner/namespace or missing,
+substituted or duplicate required edges fail closed. The pinned role
+ownership exception is retained. Disabled login events must have no
+tags; this is not permission to enable or execute an event. The
+independent absence verifier performs the same early startup checks
+and, if events exist, the bounded structural declaration/dependency
+checks before accepting absence. No selected user routine source or
+definition is read by that verifier. The fixed allowlist remains 46
+structural queries plus the one separately gated definition query;
+only the order of the existing selected raw-source query changes.
+
+Targeted offline regressions use synthetic fake connections, catalog
+records, and local stdlib process/file mocks. They cover missing and
+mismatched receipt fields, wrong flag types, malformed/future/expired
+timestamps, phase time reserves, expiry during setup or credential
+entry, refusal before worker launch and verifier connection, terminal
+receipt suppression, mismatched database flag/OID, valid and
+inconsistent event declaration/dependency anchors before routine
+source, independent verifier withholding and stale prior evidence.
+No actual database definitions or functions were collected/invoked.
+Retain the established PostgreSQL 17 compatibility, privilege, ACL,
+transaction, dependency, fingerprint, runtime and cleanup restrictions.
+
+Candidate source SHA-256:
+`993100c3a25eff14271762f92a3968cf93cc200b8b2e34fcaca1be417164ca1d`.
+Versioned query/control manifest SHA-256:
+`81af0251156c951c1bbea3abb8904a3c240641b7b06b757524db41a2f93340e4`.
+
+Next gate: independent technical/security review of the exact draft
+head and its exact-head offline CI evidence before considering a
+separately approved isolated PostgreSQL 17 compatibility test design.
+Managed DEV access remains HOLD; neither the receipt gates nor offline
+tests establish a live server baseline or database compatibility.
+
+Offline implementation validation: eight added targeted test methods
+(with multiple negative subcases), 285 total passing stdlib unit tests
+(11 local-builder, 99 rollback-runner and 175 preflight), Bash syntax
+parse and all seven Python source compile checks passed. Git tree
+reconciliation against updated DEV head
+`37b9b57e7e6751471742d63d8061f8de7a59c841` found only the two
+INTEL-004 HTML files changed since reviewed base
+`b19ae853df1950332843a272e4f3a38b40d560ba`; neither overlaps the
+three candidate files. The candidate is a fast-forward of the existing
+draft review branch, without rebasing or importing content changes.
+The reviewed runtime Dockerfile and requirements lock blobs remain
+identical to the reviewed base and updated DEV. Exact-head GitHub CI
+is checked separately after the commit.

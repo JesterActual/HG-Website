@@ -77,7 +77,7 @@ def spec(sql, fields, minimum=0, maximum=2048, key_count=1, *, duplicate_full_ro
 
 # Exact candidate profile; the managed build-to-number mapping requires
 # independent operator review. No range, auto-discovery or PG16 fallback.
-SERVER_PROFILE = "postgresql-17.12-linux-amd64-v1"
+SERVER_PROFILE = "postgresql-17.12-linux-amd64-v2"
 SERVER_VERSION = 170012
 REPORTED_PROVIDER_VERSION = "17.12.0.002"
 MAINTAIN_ROLE_OID = 6337
@@ -305,18 +305,6 @@ SELECT p.oid::bigint,t.name,p.polname::text,p.polcmd::text,p.polpermissive,
  p.polroles::text,p.polqual::text,p.polwithcheck::text
 FROM pg_catalog.pg_policy p JOIN targets t ON t.oid=p.polrelid ORDER BY 1
 """, "oid:i relation:s name:s command:s permissive:b roles:s using:?s check:?s"),
-    "routines": spec(ROUTINES + """
-SELECT p.oid::bigint,n.nspname::text,p.proname::text,p.prokind::text,
- p.proowner::bigint,l.lanname::text,p.provolatile::text,p.prosecdef,p.proconfig::text,
- p.prosrc,p.probin,p.prosqlbody::text,p.proargdefaults::text,p.proargtypes::text,
- p.proallargtypes::text,p.prorettype::bigint,p.proargmodes::text,
- p.proargnames::text,p.procost::text,p.prorows::text,p.prosupport::oid::bigint,p.protrftypes::text,p.proleakproof,
- p.pronamespace::bigint,p.prolang::bigint,p.proisstrict,p.proretset,p.proparallel::text,
- p.provariadic::bigint,p.pronargs::int,p.pronargdefaults::int
-FROM routines r JOIN pg_catalog.pg_proc p ON p.oid=r.oid
- JOIN pg_catalog.pg_namespace n ON n.oid=p.pronamespace
- JOIN pg_catalog.pg_language l ON l.oid=p.prolang ORDER BY 1
-""", "oid:i schema:s name:s kind:s owner:i language:s volatility:s definer:b config:?s raw_source:s raw_binary:?s raw_sql_body:?s raw_defaults:?s args:s all_args:?s return_oid:i modes:?s arg_names:?s cost:s rows:s support:i transforms:?s leakproof:b namespace:i language_oid:i strict:b set_return:b parallel:s variadic:i nargs:i defaults:i", 1),
     "inheritance": spec(TARGETS + """
 SELECT i.inhrelid::bigint,i.inhparent::bigint,i.inhseqno::int,i.inhdetachpending
 FROM pg_catalog.pg_inherits i ORDER BY 1,2,3
@@ -450,6 +438,18 @@ WHERE n.nspname='pg_catalog' AND c.relname IN
  'pg_event_trigger','pg_extension','pg_cast','pg_operator','pg_opclass','pg_collation','pg_language','pg_authid','pg_tablespace','pg_namespace')
 ORDER BY 1
 """, "name:s oid:i", 18, 18),
+    "routines": spec(ROUTINES + """
+SELECT p.oid::bigint,n.nspname::text,p.proname::text,p.prokind::text,
+ p.proowner::bigint,l.lanname::text,p.provolatile::text,p.prosecdef,p.proconfig::text,
+ p.prosrc,p.probin,p.prosqlbody::text,p.proargdefaults::text,p.proargtypes::text,
+ p.proallargtypes::text,p.prorettype::bigint,p.proargmodes::text,
+ p.proargnames::text,p.procost::text,p.prorows::text,p.prosupport::oid::bigint,p.protrftypes::text,p.proleakproof,
+ p.pronamespace::bigint,p.prolang::bigint,p.proisstrict,p.proretset,p.proparallel::text,
+ p.provariadic::bigint,p.pronargs::int,p.pronargdefaults::int
+FROM routines r JOIN pg_catalog.pg_proc p ON p.oid=r.oid
+ JOIN pg_catalog.pg_namespace n ON n.oid=p.pronamespace
+ JOIN pg_catalog.pg_language l ON l.oid=p.prolang ORDER BY 1
+""", "oid:i schema:s name:s kind:s owner:i language:s volatility:s definer:b config:?s raw_source:s raw_binary:?s raw_sql_body:?s raw_defaults:?s args:s all_args:?s return_oid:i modes:?s arg_names:?s cost:s rows:s support:i transforms:?s leakproof:b namespace:i language_oid:i strict:b set_return:b parallel:s variadic:i nargs:i defaults:i", 1),
     "activity": spec("""
 SELECT coalesce(a.backend_type,'unknown'),coalesce(a.state,'unknown'),count(*)
 FROM pg_catalog.pg_stat_activity a WHERE a.datname=current_database()
@@ -514,11 +514,17 @@ ABSENCE_SECONDS = 8
 VERIFY_PHASE_SECONDS = 18
 EVIDENCE_SECONDS = 10
 POLL_SECONDS = .25
+# Conservatively require the existing baseline and quiet-window approval to
+# cover both phases. No clock skew or future observation grace is accepted.
+EVIDENCE_MAX_AGE_SECONDS = 3600
+COLLECT_RESERVE_SECONDS = PHASE_SECONDS + VERIFY_PHASE_SECONDS + EVIDENCE_SECONDS + 2*STOP_GRACE
+VERIFY_RESERVE_SECONDS = VERIFY_PHASE_SECONDS + EVIDENCE_SECONDS + STOP_GRACE
+EVENT_TRIGGER_TYPE_OID = 3838
 MAX_PACKET = 4096
 MAX_FIELD_BYTES = 128 * 1024
 MAX_EVIDENCE_BYTES = 32 * 1024 * 1024
 HEX = re.compile(r"[0-9a-f]{64}")
-TAG = re.compile(r"hg-preflight124-[0-9a-f]{32}(?:-verify)?")
+TAG = re.compile(r"hg-preflight126-[0-9a-f]{32}(?:-verify)?")
 CODES = frozenset({
     "approval_required", "unsafe_environment", "runtime_mismatch", "ca_invalid",
     "connection_failed", "connection_mismatch", "state_mismatch", "settings_mismatch",
@@ -529,7 +535,8 @@ CODES = frozenset({
     "operator_interrupted", "credentials_unavailable", "inventory_drift",
     "deparse_unproven", "dependency_unresolved", "privilege_incomplete",
     "provenance_mismatch", "deadline_exceeded", "evidence_unavailable",
-    "startup_unproven", "server_baseline_mismatch", "collation_unresolved", "replication_unresolved"
+    "startup_unproven", "server_baseline_mismatch", "collation_unresolved", "replication_unresolved",
+    "evidence_expired"
 })
 
 class Blocked(Exception):
@@ -681,6 +688,7 @@ def connect(tag, password, ca, ca_sha, prov):
     rootcert = check_ca(ca,ca_sha)
     # No user DSN. All connection parameters fixed except private password
     # and independently fingerprinted CA. No fallback to a libpq passfile.
+    require_profile(prov,minimum_remaining=VERIFY_RESERVE_SECONDS if tag.endswith("-verify") else COLLECT_RESERVE_SECONDS)
     try:
         return psycopg.connect(host=HOST,port=5432,dbname="postgres",user="postgres",
             password=password,sslmode="verify-full",sslrootcert=rootcert,
@@ -1738,7 +1746,7 @@ def review_startup_inventory(data, prov=None):
     roles={x["oid"] for x in data["roles"]}
     require(counts["event_triggers"]==len(events) and counts["roles"]==len(data["roles"])
             and db["owner"] in roles,"startup_unproven")
-    require(not db["has_login_event"] and all(x["owner"] in roles and x["function"]>0
+    require(db["has_login_event"] is False and all(x["owner"] in roles and x["function"]>0
             and x["enabled"] in ("O","D","R","A") and x["event"] in
             ("login","ddl_command_start","ddl_command_end","sql_drop","table_rewrite")
             and (x["event"]!="login" or (x["enabled"]=="D" and x["tags"] is None))
@@ -1757,15 +1765,88 @@ def review_startup_inventory(data, prov=None):
             "replication_unresolved")
     if prov is not None:
         require_profile(prov)
-        require(locale_digest(db)==prov["reviewed_locale_sha256"]
+        require(db["oid"]==prov["startup_receipt"]["database_oid"]
+                and locale_digest(db)==prov["reviewed_locale_sha256"]
                 and sha(data["preload"])==prov["reviewed_preload_sha256"],
                 "server_baseline_mismatch")
+
+
+# Only bounded structural catalogs; no user routine text or deparser.
+EVENT_RECONCILIATION_KEYS = ("types","routine_catalog","namespaces","languages",
+                             "dependencies","shared_dependencies","extensions","catalog_ids")
+
+
+def review_event_trigger_functions(data):
+    events=data["event_triggers"]
+    event_class=CATALOG_OIDS["pg_event_trigger"]
+    ids={x["oid"] for x in events}
+    require(all(x["object"] in ids for x in data["dependencies"]+data["shared_dependencies"]
+                if x["class"]==event_class),"startup_unproven")
+    if not events:
+        return
+    counts=data["graph_counts"][0]
+    require(all(counts[k]==len(data[k]) for k in EVENT_RECONCILIATION_KEYS if k!="catalog_ids"),
+            "startup_unproven")
+    require({x["name"]:x["oid"] for x in data["catalog_ids"]}==CATALOG_OIDS,
+            "startup_unproven")
+    roles={x["oid"] for x in data["roles"]}
+    routines={x["oid"]:x for x in data["routine_catalog"]}
+    namespaces={x["oid"]:x for x in data["namespaces"]}
+    languages={x["oid"]:x for x in data["languages"]}
+    types={x["oid"]:x for x in data["types"]}
+    extensions={x["oid"] for x in data["extensions"]}
+    t=types.get(EVENT_TRIGGER_TYPE_OID,{})
+    require(tuple(t.get(k) for k in ("schema","name","namespace","owner","kind","category",
+            "defined","length","byval","input","output","receive","send","base","element","relation","collation"))
+            ==("pg_catalog","event_trigger",11,10,"p","P",True,"4",True,3594,3595,0,0,0,0,0,0)
+            and t.get("defined") is True and t.get("byval") is True
+            and namespaces.get(11,{}).get("name")=="pg_catalog" and 10 in roles
+            and exact_routine(routines.get(3594,{}),name="event_trigger_in",language="internal",
+                language_oid=12,return_oid=EVENT_TRIGGER_TYPE_OID,args="2275",strict=False,
+                volatility="i",parallel="s",owner=10)
+            and exact_routine(routines.get(3595,{}),name="event_trigger_out",language="internal",
+                language_oid=12,return_oid=2275,args=str(EVENT_TRIGGER_TYPE_OID),strict=True,
+                volatility="i",parallel="s",owner=10)
+            and all(routines[x].get("internal_source")==routines[x].get("name")
+                    and routines[x].get("has_binary") is False for x in (3594,3595))
+            and languages.get(12,{}).get("name")=="internal","startup_unproven")
+    function_class=CATALOG_OIDS["pg_proc"]
+    require(len({x["oid"] for x in events})==len(events)
+            and len({x["name"] for x in events})==len(events),"startup_unproven")
+    for event in events:
+        f=routines.get(event["function"],{})
+        require(event["oid"]>0 and f.get("oid")==event["function"] and f.get("owner") in roles
+                and f.get("kind")=="f" and f.get("return_oid")==EVENT_TRIGGER_TYPE_OID
+                and f.get("nargs")==f.get("defaults")==f.get("variadic")==0 and f.get("args")==""
+                and f.get("set_return") is False and f.get("has_arg_defaults") is False
+                and all(f.get(k) is None for k in ("all_args","modes","arg_names"))
+                and f.get("namespace") in namespaces
+                and namespaces[f["namespace"]]["name"]==f.get("schema")
+                and namespaces[f["namespace"]]["owner"] in roles
+                and f.get("language_oid") in languages
+                and languages[f["language_oid"]]["name"]==f.get("language")
+                and languages[f["language_oid"]]["owner"] in roles,"startup_unproven")
+        edges=[x for x in data["dependencies"] if x["class"]==event_class and x["object"]==event["oid"]]
+        # A PostgreSQL-created event trigger has exactly one normal function
+        # edge; optional extension dependencies must resolve, not substitute it.
+        expected={"class":event_class,"object":event["oid"],"sub":0,"refclass":function_class,
+                  "refobject":event["function"],"refsub":0,"kind":"n"}
+        require(edges.count(expected)==1 and all(x==expected or
+                (x["sub"]==x["refsub"]==0 and x["refclass"]==CATALOG_OIDS["pg_extension"]
+                 and x["refobject"] in extensions and x["kind"] in ("e","x")) for x in edges),
+                "startup_unproven")
+        shared=[x for x in data["shared_dependencies"] if x["class"]==event_class and x["object"]==event["oid"]]
+        # Ownership dependencies are omitted for pinned role OIDs.
+        owner_edge={"database":data["database"][0]["oid"],"class":event_class,"object":event["oid"],
+                    "sub":0,"refclass":CATALOG_OIDS["pg_authid"],"refobject":event["owner"],"kind":"o"}
+        require(shared==([] if event["owner"]<FIRST_UNPINNED_OID else [owner_edge]),"startup_unproven")
 
 
 def review_contract(data, prov=None):
     require(set(data)==set(STRUCTURAL_QUERIES),"contract_mismatch")
     require(data["server_version"]==[{"version":SERVER_VERSION}],"unsupported_server")
     review_startup_inventory(data,prov)
+    review_event_trigger_functions(data)
     counts=data["graph_counts"][0]
     require(all(counts[k]==len(data[k]) for k in counts),"dependency_unresolved")
     rpc=data["rpc"][0]
@@ -1933,6 +2014,8 @@ def collect_catalogs(conn,*,prov,stage="structural",approved_digest=None,approve
     data={}
     total=0
     for key in STRUCTURAL_QUERIES:
+        if key=="routines":
+            review_event_trigger_functions(data)
         data[key]=query_metadata(conn,key)
         total+=len(canon(data[key]))
         require(total<=MAX_EVIDENCE_BYTES-65536,"result_limit")
@@ -1972,6 +2055,10 @@ def verify_absence(conn,tag,identity,*,prov,clock=time.monotonic,sleep=time.slee
             # baseline, but only bounded metadata and exact absence controls.
             startup={k:query_metadata(conn,k,verify=True) for k in STARTUP_KEYS}
             review_startup_inventory(startup,prov)
+            if startup["event_triggers"]:
+                startup.update({k:query_metadata(conn,k,verify=True) for k in EVENT_RECONCILIATION_KEYS})
+                review_event_trigger_functions(startup)
+            require_profile(prov)
             row=one(conn,ABSENT,2,(tag,pid,stamp))
             check_tx_settings(conn,verify=True)
             require(clock()<deadline,"deadline_exceeded")
@@ -1987,7 +2074,9 @@ def verify_absence(conn,tag,identity,*,prov,clock=time.monotonic,sleep=time.slee
             raise primary
         if cleanup is not None: raise cleanup
         require(clock()<=deadline,"deadline_exceeded")
-        if row[0]==0: return
+        if row[0]==0:
+            require_profile(prov)
+            return
         sleep(min(POLL_SECONDS,max(0,deadline-clock())))
     raise Blocked("backend_present")
 
@@ -1997,7 +2086,7 @@ def verify_absence(conn,tag,identity,*,prov,clock=time.monotonic,sleep=time.slee
 # required; filesystem type is not an attestation of underlying storage.
 DIR_FLAGS=os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW|os.O_CLOEXEC
 LOCAL_FS=frozenset((0xEF53,0x58465342,0x9123683E,0x794C7630,0x01021994))
-RUN_ID=re.compile(r"hg-preflight124-[0-9a-f]{32}")
+RUN_ID=re.compile(r"hg-preflight126-[0-9a-f]{32}")
 EVIDENCE_NAMES=frozenset(("metadata.private.json","status.json"))
 BASE_IMAGE="sha256:139b4d7d7a59d354cc889099e972f4b3e1652b71ee03209024e74c76660d8ac7"
 SQL_ARTIFACT_SHA="e9bb20ac49221123c344321bf2634936ac9135b93ed023b1e4b866ec717921f6"
@@ -2136,7 +2225,67 @@ def source_digest():
                 (after.st_size,after.st_mtime_ns,after.st_ctime_ns),"provenance_mismatch")
         return hashlib.sha256(content).hexdigest()
 
-def require_profile(prov):
+def utc_now():
+    return datetime.now(timezone.utc)
+
+
+def utc_timestamp(value, code):
+    try:
+        require(type(value) is str,code)
+        t=datetime.fromisoformat(value)
+        require(t.utcoffset()==timedelta(0) and t.isoformat()==value,code)
+        return t
+    except (ValueError,TypeError,OverflowError):
+        raise Blocked(code) from None
+
+
+def startup_receipt_payload(commit,source_sha,image_digest,ca_sha,server_baseline_sha,locale_sha,preload_sha,*,
+                            database_oid,login_event_flag,login_evidence_sha,quiet_evidence_sha,
+                            observed_at,quiet_start,quiet_end):
+    # This canonical, nonsecret envelope binds independently reviewed
+    # records; it is not provider attestation and must never be fabricated
+    # from the collector's own postconnection observations.
+    return {"project":PROJECT,"direct_host":HOST,"database":"postgres","database_oid":database_oid,
+            "server_profile":SERVER_PROFILE,"server_version":SERVER_VERSION,
+            "provider_version":REPORTED_PROVIDER_VERSION,"reviewed_commit":commit,
+            "source_sha256":source_sha,"query_inventory_sha256":query_digest(),
+            "runtime_image":image_digest,"ca_sha256":ca_sha,"server_baseline_sha256":server_baseline_sha,
+            "locale_sha256":locale_sha,"preload_sha256":preload_sha,"has_login_event":login_event_flag,
+            "login_flag_evidence_sha256":login_evidence_sha,"quiet_window_evidence_sha256":quiet_evidence_sha,
+            "observed_at_utc":observed_at,"quiet_start_utc":quiet_start,"quiet_end_utc":quiet_end}
+
+
+def validate_startup_receipt(prov,*,minimum_remaining=0):
+    receipt=prov.get("startup_receipt")
+    digest=prov.get("startup_receipt_sha256")
+    require(type(receipt) is dict and type(digest) is str and bool(HEX.fullmatch(digest))
+            and all(type(k) is str and type(v) in (str,int,bool) for k,v in receipt.items()),
+            "provenance_mismatch")
+    expected=startup_receipt_payload(prov["reviewed_commit"],prov["source_sha256"],
+        prov["operator_reviewed_runtime_image"],prov["ca_sha256"],prov["operator_reviewed_server_baseline_sha256"],
+        prov["reviewed_locale_sha256"],prov["reviewed_preload_sha256"],
+        database_oid=receipt.get("database_oid"),login_event_flag=False,
+        login_evidence_sha=receipt.get("login_flag_evidence_sha256"),
+        quiet_evidence_sha=receipt.get("quiet_window_evidence_sha256"),
+        observed_at=receipt.get("observed_at_utc"),quiet_start=receipt.get("quiet_start_utc"),
+        quiet_end=receipt.get("quiet_end_utc"))
+    require(type(receipt.get("database_oid")) is int and 0<receipt["database_oid"]<=4294967295
+            and receipt.get("has_login_event") is False
+            and all(type(receipt.get(k)) is str and bool(HEX.fullmatch(receipt[k]))
+                    for k in ("login_flag_evidence_sha256","quiet_window_evidence_sha256"))
+            and receipt["login_flag_evidence_sha256"]!=receipt["quiet_window_evidence_sha256"]
+            and canon(receipt)==canon(expected) and sha(receipt)==digest,"provenance_mismatch")
+    observed=utc_timestamp(receipt["observed_at_utc"],"provenance_mismatch")
+    start=utc_timestamp(receipt["quiet_start_utc"],"provenance_mismatch")
+    end=utc_timestamp(receipt["quiet_end_utc"],"provenance_mismatch")
+    now=utc_now()
+    require(start<=observed<=now<end and end-start<=timedelta(seconds=EVIDENCE_MAX_AGE_SECONDS)
+            and now-observed<timedelta(seconds=EVIDENCE_MAX_AGE_SECONDS)
+            and end-now>=timedelta(seconds=minimum_remaining),"evidence_expired")
+    return start,observed,end
+
+
+def require_profile(prov,*,minimum_remaining=0):
     require(type(prov) is dict and prov.get("server_profile")==SERVER_PROFILE
             and type(prov.get("reviewed_server_version")) is int
             and prov["reviewed_server_version"]==SERVER_VERSION
@@ -2157,11 +2306,12 @@ def require_profile(prov):
             and all(type(prov.get(k)) is str and HEX.fullmatch(prov[k]) for k in
                     ("operator_reviewed_server_baseline_sha256","reviewed_locale_sha256",
                      "reviewed_preload_sha256")),"provenance_mismatch")
+    validate_startup_receipt(prov,minimum_remaining=minimum_remaining)
 
 
 def provenance(commit,source_sha,image_digest,ca_sha,server_version,server_baseline_sha,*,
                reported_provider_version,provider_mapping_reviewed,startup_hooks_reviewed,
-               replication_collation_reviewed,locale_sha,preload_sha):
+               replication_collation_reviewed,locale_sha,preload_sha,startup_receipt,startup_receipt_sha):
     require(type(commit) is str and bool(GIT_SHA.fullmatch(commit))
             and type(source_sha) is str and bool(HEX.fullmatch(source_sha))
             and source_digest()==source_sha and type(image_digest) is str
@@ -2176,6 +2326,7 @@ def provenance(commit,source_sha,image_digest,ca_sha,server_version,server_basel
             "startup_hooks_absence_reviewed":startup_hooks_reviewed,
             "replication_collation_baseline_reviewed":replication_collation_reviewed,
             "reviewed_locale_sha256":locale_sha,"reviewed_preload_sha256":preload_sha,
+            "startup_receipt":startup_receipt,"startup_receipt_sha256":startup_receipt_sha,
             "authorization_sql_sha256":SQL_ARTIFACT_SHA,"runtime_lock_sha256":LOCK_SHA,
             "pinned_base_image":BASE_IMAGE,"operator_reviewed_runtime_image":image_digest,
             "ca_sha256":ca_sha,"reviewed_server_version":server_version,
@@ -2220,9 +2371,10 @@ def validate_prior(fd,run_id,approved_inventory,approved_metadata,approved_statu
                 and status["cleanup_disposition"]=="EXACT_IDENTITY_ABSENT"
                 and status["live_authorization_test_approved"] is False
                 and status["requires_human_review"] is True,"inventory_drift")
-        for value in (meta["time_utc"],status["time_utc"]):
-            require(type(value) is str and datetime.fromisoformat(value).utcoffset()==timedelta(0),"inventory_drift")
-        require(datetime.fromisoformat(meta["time_utc"])<=datetime.fromisoformat(status["time_utc"]),"inventory_drift")
+        _,observed,end=validate_startup_receipt(prov)
+        meta_time=utc_timestamp(meta["time_utc"],"inventory_drift")
+        status_time=utc_timestamp(status["time_utc"],"inventory_drift")
+        require(observed<=meta_time<=status_time<=utc_now()<end,"inventory_drift")
         version=prov["reviewed_server_version"]
         require(type(version) is int and version==SERVER_VERSION and type(meta["server_version"]) is int and meta["server_version"]==version
                 and meta["catalogs"]["server_version"]==[{"version":version}]
@@ -2254,6 +2406,7 @@ def validate_prior(fd,run_id,approved_inventory,approved_metadata,approved_statu
             require(type(rows) is list and all(type(r) is dict and set(r)=={n for n,_ in q.fields} for r in rows),"inventory_drift")
             validated_rows([tuple(r[n] for n,_ in q.fields) for r in rows],q)
         require(canon(review_contract(data,prov))==canon(meta["analysis"]),"inventory_drift")
+        require_profile(prov)
         return True
     except Blocked: raise
     except BaseException: raise Blocked("evidence_failed") from None
@@ -2372,6 +2525,7 @@ def session_work(phase,tag,password,ca,ca_sha,folderfd,identity,notify,stage,pro
         require(ca_sha==prov["ca_sha256"],"provenance_mismatch")
         active_tag=tag if phase=="collect" else tag+"-verify"
         if phase=="verify": validate_identity(identity,tag)
+        require_profile(prov,minimum_remaining=VERIFY_RESERVE_SECONDS if phase=="verify" else COLLECT_RESERVE_SECONDS)
         conn=connector(active_tag,password,ca,ca_sha,prov)
         report["connected"]=True
         version=check_connection(conn,active_tag)
@@ -2410,6 +2564,7 @@ def session_work(phase,tag,password,ca,ca_sha,folderfd,identity,notify,stage,pro
         try:
             require(report["transaction_attempted"] and report["rollback_ack_idle"] and report["closed"],
                     "cleanup_uncertain")
+            require_profile(prov)
             if phase=="collect":
                 report["inventory_sha256"]=payload["inventory_sha256"]
                 metadata={"status":"COLLECTED_NOT_APPROVED","project":PROJECT,"run_id":tag,
@@ -2556,6 +2711,7 @@ def supervise(phase,tag,password,ca,ca_sha,folderfd,identity,stage,prov,approved
     launched=False
     try:
         require(not STOP_REQUESTED,"operator_interrupted")
+        require_profile(prov,minimum_remaining=COLLECT_RESERVE_SECONDS if phase=="collect" else VERIFY_RESERVE_SECONDS)
         ctx=multiprocessing.get_context("spawn")
         parent,child=socket.socketpair(socket.AF_UNIX,socket.SOCK_SEQPACKET)
         proc=ctx.Process(target=entry,args=(child,phase,tag,password,ca,ca_sha,
@@ -2564,6 +2720,7 @@ def supervise(phase,tag,password,ca,ca_sha,folderfd,identity,stage,prov,approved
         require(not STOP_REQUESTED,"operator_interrupted")
         send_folder(parent,folderfd,deadline)
         require(not STOP_REQUESTED,"operator_interrupted")
+        require_profile(prov,minimum_remaining=COLLECT_RESERVE_SECONDS if phase=="collect" else VERIFY_RESERVE_SECONDS)
         send(parent,{"kind":"start"},deadline); result["start_sent"]=True
         msg=receive(parent,min(deadline,time.monotonic()+HANDSHAKE_SECONDS),interruptible=True)
         if msg.get("kind")=="identity":
@@ -2683,7 +2840,7 @@ def bounded_evidence(fd,operation,args=None,*,entry=evidence_worker):
 TRUST_FAILURES=frozenset(("unsafe_environment","runtime_mismatch","ca_invalid","connection_failed",
     "connection_mismatch","unsupported_server","settings_mismatch","identity_invalid",
     "credentials_unavailable","state_mismatch","worker_protocol","provenance_mismatch",
-    "startup_unproven","server_baseline_mismatch","collation_unresolved","replication_unresolved"))
+    "startup_unproven","server_baseline_mismatch","collation_unresolved","replication_unresolved","evidence_expired"))
 # Only cleanly reaped, trusted, positively identified and continued workers
 # can trigger the independently approved verifier. Missing report after
 # watchdog timeout is eligible only if identity was retained and reap proved.
@@ -2715,12 +2872,14 @@ def execute_collection(password,ca,ca_sha,folderfd,tag,stage,prov,approved_diges
     absence=False; digest=None; inventory=None
     disposition="NOT_STARTED_OR_UNCERTAIN"
     try:
+        require_profile(prov,minimum_remaining=COLLECT_RESERVE_SECONDS)
         collected=supervisor("collect",tag,password,ca,ca_sha,folderfd,None,stage,prov,approved_digest,approved)
         f,c=phase_failures(collected); failures.extend(f); cleanup.extend(c)
         if STOP_REQUESTED: failures.append("operator_interrupted")
         # Independent connection explicitly contingent on validated original
         # target/identity and proved reap. No automatic retry on trust failure.
         if eligible_verifier(collected) and not STOP_REQUESTED:
+            require_profile(prov,minimum_remaining=VERIFY_RESERVE_SECONDS)
             verified=supervisor("verify",tag,password,ca,ca_sha,folderfd,collected["identity"],stage,prov)
             f,c=phase_failures(verified); failures.extend(f); cleanup.extend(c)
             distinct=verified["identity"] is not None and distinct_backends(collected["identity"],verified["identity"],tag)
@@ -2735,7 +2894,7 @@ def execute_collection(password,ca,ca_sha,folderfd,tag,stage,prov,approved_diges
             r=collected["report"]
             proven_no_connection=(collected["worker_reaped"] and collected["normal_exit"] and r is not None
                 and not r["connected"] and r["failure"] in
-                {"unsafe_environment","runtime_mismatch","ca_invalid","credentials_unavailable","provenance_mismatch"})
+                {"unsafe_environment","runtime_mismatch","ca_invalid","credentials_unavailable","provenance_mismatch","evidence_expired"})
             disposition="PRECONNECT_REFUSAL_PROVEN" if proven_no_connection else "NO_RECONNECT_TRUST_OR_REAP_UNCERTAIN"
             if not proven_no_connection: cleanup.append("cleanup_uncertain")
         report=collected["report"] or report_template()
@@ -2744,6 +2903,7 @@ def execute_collection(password,ca,ca_sha,folderfd,tag,stage,prov,approved_diges
             if not failures: failures.append("evidence_failed")
         elif evidence(folderfd,"digest")!=digest:
             failures.append("evidence_failed")
+        require_profile(prov)
     except BaseException as exc:
         failures.append(code_of(exc)); cleanup.append("cleanup_uncertain")
         if isinstance(exc,PhaseFailure): cleanup.extend(exc.cleanup)
@@ -2762,7 +2922,9 @@ def execute_collection(password,ca,ca_sha,folderfd,tag,stage,prov,approved_diges
         try:
             out=evidence(folderfd,"status",summary)
             require(type(out) is str and bool(HEX.fullmatch(out)),"evidence_failed")
-            if not STOP_REQUESTED and ok and receipt_sink is not None: receipt_sink(out)
+            if not STOP_REQUESTED and ok and receipt_sink is not None:
+                require_profile(prov)
+                receipt_sink(out)
         except BaseException as exc:
             # Preserve the original outcome even if final evidence cannot be
             # persisted. No exception text, paths, identifiers or metadata.
@@ -2829,6 +2991,14 @@ def main(argv=None):
     p.add_argument("--reviewed-locale-sha256",default="")
     p.add_argument("--reviewed-preload-sha256",default="")
     p.add_argument("--reviewed-server-baseline-sha256",default="")
+    p.add_argument("--reviewed-startup-database-oid",type=int,default=0)
+    p.add_argument("--reviewed-login-event-flag",choices=("false",),default="")
+    p.add_argument("--reviewed-login-event-evidence-sha256",default="")
+    p.add_argument("--reviewed-quiet-window-evidence-sha256",default="")
+    p.add_argument("--reviewed-baseline-observed-at-utc",default="")
+    p.add_argument("--reviewed-quiet-start-utc",default="")
+    p.add_argument("--reviewed-quiet-end-utc",default="")
+    p.add_argument("--reviewed-startup-receipt-sha256",default="")
     p.add_argument("--ca-file",default="")
     p.add_argument("--ca-sha256",default="")
     p.add_argument("--evidence-root",default="")
@@ -2879,13 +3049,23 @@ def main(argv=None):
             check_environment(os.environ)
             check_runtime()
             ca=check_ca(args.ca_file,args.ca_sha256)
+            startup_receipt=startup_receipt_payload(args.reviewed_commit,args.reviewed_source_sha256,
+                args.reviewed_runtime_image,args.ca_sha256,args.reviewed_server_baseline_sha256,
+                args.reviewed_locale_sha256,args.reviewed_preload_sha256,
+                database_oid=args.reviewed_startup_database_oid,
+                login_event_flag=False if args.reviewed_login_event_flag=="false" else None,
+                login_evidence_sha=args.reviewed_login_event_evidence_sha256,
+                quiet_evidence_sha=args.reviewed_quiet_window_evidence_sha256,
+                observed_at=args.reviewed_baseline_observed_at_utc,
+                quiet_start=args.reviewed_quiet_start_utc,quiet_end=args.reviewed_quiet_end_utc)
             prov=provenance(args.reviewed_commit,args.reviewed_source_sha256,args.reviewed_runtime_image,args.ca_sha256,
                             args.reviewed_server_version,args.reviewed_server_baseline_sha256,
                             reported_provider_version=args.reported_provider_version,
                             provider_mapping_reviewed=args.confirmed_provider_version_mapping,
                             startup_hooks_reviewed=args.confirmed_no_login_event_or_startup_hooks,
                             replication_collation_reviewed=args.confirmed_replication_collation_baseline,
-                            locale_sha=args.reviewed_locale_sha256,preload_sha=args.reviewed_preload_sha256)
+                            locale_sha=args.reviewed_locale_sha256,preload_sha=args.reviewed_preload_sha256,
+                            startup_receipt=startup_receipt,startup_receipt_sha=args.reviewed_startup_receipt_sha256)
         require(not STOP_REQUESTED,"operator_interrupted")
         require(sys.stdin.isatty() and sys.stderr.isatty(),"credentials_unavailable")
         rootfd=bounded_open(args.evidence_root)
@@ -2906,16 +3086,18 @@ def main(argv=None):
                 "inventory_sha256":args.approved_inventory_sha256,"metadata_sha256":args.approved_metadata_sha256,
                 "status_sha256":args.approved_status_sha256,"operator_confirmed_prior_exit_and_safety":True}}
         require(not STOP_REQUESTED,"operator_interrupted")
-        run_id="hg-preflight124-"+uuid.uuid4().hex
+        run_id="hg-preflight126-"+uuid.uuid4().hex
         folderfd=bounded_open(rootfd,run_id,create=True)
         # Fixed generated receipt only, no operator path or metadata.
         print("Private run receipt:",run_id,flush=True)
         require(not STOP_REQUESTED,"operator_interrupted")
+        require_profile(prov,minimum_remaining=COLLECT_RESERVE_SECONDS)
         with preconnection_deadline(120), warnings.catch_warnings():
             warnings.simplefilter("error",getpass.GetPassWarning)
             password=getpass.getpass("DEV database password (not logged): ")
         require(not STOP_REQUESTED,"operator_interrupted")
         require(bool(password),"credentials_unavailable")
+        require_profile(prov,minimum_remaining=COLLECT_RESERVE_SECONDS)
         ok=execute_collection(password,ca,args.ca_sha256,folderfd,run_id,args.stage,prov,
             args.approved_inventory_sha256 or None,args.confirmed_definition_safety_and_privileged_access,
             receipt_sink=receipt.append)
@@ -2942,10 +3124,12 @@ def main(argv=None):
               file=sys.stderr,flush=True)
         return 1
     try:
+        validate_startup_receipt(prov)
         print("Private status receipt SHA-256:",receipt[0],flush=True)
         require(not STOP_REQUESTED,"operator_interrupted")
         print("Metadata collected; HOLD for independent review.",flush=True)
         require(not STOP_REQUESTED,"operator_interrupted")
+        validate_startup_receipt(prov)
     except BaseException as exc:
         print("HOLD:","operator_interrupted" if STOP_REQUESTED else code_of(exc),
               file=sys.stderr,flush=True)

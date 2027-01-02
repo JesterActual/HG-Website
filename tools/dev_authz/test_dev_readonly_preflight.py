@@ -12,13 +12,13 @@ import signal
 import tempfile
 import time
 import unittest
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace as NS
 from unittest.mock import patch, Mock
 
 import dev_readonly_preflight as p
 
-TAG="hg-preflight124-"+"a"*32
+TAG="hg-preflight126-"+"a"*32
 STAMP="2026-12-26T17:00:00+00:00"
 FP="b"*64
 PW="synthetic-not-a-real-credential"
@@ -33,6 +33,14 @@ FIXTURE_PRELOAD=[{"shared":"","session":"","local":""}]
 PROFILE_KW=dict(reported_provider_version="17.12.0.002",provider_mapping_reviewed=True,
     startup_hooks_reviewed=True,replication_collation_reviewed=True,
     locale_sha=p.locale_digest(FIXTURE_DATABASE),preload_sha=p.sha(FIXTURE_PRELOAD))
+# A fresh, synthetic operator receipt only. No real project evidence or access.
+NOW=p.utc_now()
+STARTUP=p.startup_receipt_payload("a"*40,p.source_digest(),"sha256:"+FP,FP,FP,
+    PROFILE_KW["locale_sha"],PROFILE_KW["preload_sha"],database_oid=500,
+    login_event_flag=False,login_evidence_sha="c"*64,quiet_evidence_sha="d"*64,
+    observed_at=(NOW-timedelta(seconds=1)).isoformat(),
+    quiet_start=(NOW-timedelta(seconds=5)).isoformat(),quiet_end=(NOW+timedelta(minutes=45)).isoformat())
+PROFILE_KW.update(startup_receipt=STARTUP,startup_receipt_sha=p.sha(STARTUP))
 PROV=p.provenance("a"*40,p.source_digest(),"sha256:"+FP,FP,170012,FP,**PROFILE_KW)
 DEFINITION_TEXT="fixture definition"
 DEFINITION_PAYLOAD=json.dumps([DEFINITION_TEXT,1,['search_path=""'],["postgres=X*/postgres"]],ensure_ascii=False)
@@ -1309,7 +1317,7 @@ class Step103Tests(unittest.TestCase):
                         if fail: raise OSError(PW)
                 handlers={s:signal.getsignal(s) for s in (signal.SIGINT,signal.SIGTERM,signal.SIGALRM)}
                 try:
-                    with contextlib.redirect_stdout(out),contextlib.redirect_stderr(err),                             patch.object(p.sys.stdin,"isatty",return_value=True),patch.object(err,"isatty",return_value=True),                             patch.object(p,"check_environment"),patch.object(p,"check_runtime"),                             patch.object(p,"check_ca",return_value="/synthetic"),patch.object(p,"provenance",return_value=PROV),                             patch.object(p,"bounded_open",side_effect=[123,124]),patch.object(p.getpass,"getpass",return_value=PW),                             patch.object(p,"execute_collection",side_effect=execute),patch.object(p.os,"close",side_effect=close),                             patch.object(p,"connect",side_effect=AssertionError):
+                    with contextlib.redirect_stdout(out),contextlib.redirect_stderr(err),                             patch.object(p.sys.stdin,"isatty",return_value=True),patch.object(err,"isatty",return_value=True),                             patch.object(p,"check_environment"),patch.object(p,"check_runtime"),                             patch.object(p,"check_ca",return_value="/synthetic"),patch.object(p,"provenance",return_value=PROV),patch.object(p,"source_digest",return_value=PROV["source_sha256"]),                             patch.object(p,"bounded_open",side_effect=[123,124]),patch.object(p.getpass,"getpass",return_value=PW),                             patch.object(p,"execute_collection",side_effect=execute),patch.object(p.os,"close",side_effect=close),                             patch.object(p,"connect",side_effect=AssertionError):
                         rc=p.main(args)
                     self.assertEqual(closed,[124,123])
                     # The staged CLI now retains its fail-closed signal
@@ -1534,7 +1542,7 @@ class Step105Tests(unittest.TestCase):
                 for obj,key,opts in (
                     (p.sys.stdin,"isatty",{"return_value":True}),(err,"isatty",{"return_value":True}),
                     (p,"check_environment",{}),(p,"check_runtime",{}),(p,"check_ca",{"return_value":"/synthetic"}),
-                    (p,"provenance",{"return_value":PROV}),(p,"bounded_open",{"side_effect":[123,124]}),
+                    (p,"provenance",{"return_value":PROV}),(p,"source_digest",{"return_value":PROV["source_sha256"]}),(p,"bounded_open",{"side_effect":[123,124]}),
                     (p.getpass,"getpass",{"return_value":PW}),(p,"execute_collection",{"side_effect":execute}),
                     (p.os,"close",{"side_effect":close}),(p,"connect",{"side_effect":AssertionError})):
                     stack.enter_context(patch.object(obj,key,**opts))
@@ -1998,8 +2006,8 @@ class Step118Tests(unittest.TestCase):
         self.no_definition(conn)
 
     def test_118_exact_reviewed_source_and_manifest(self):
-        self.assertEqual(p.source_digest(),"c546ebca0635202b764d6ab90471c6e8a013b7eea2193d6bf6b906313e2b7c8d")
-        self.assertEqual(p.query_digest(),"3f85ef939e766c50783455478a9ad00298d3d1745529276290a8fc3f68040e53")
+        self.assertEqual(p.source_digest(),"993100c3a25eff14271762f92a3968cf93cc200b8b2e34fcaca1be417164ca1d")
+        self.assertEqual(p.query_digest(),"81af0251156c951c1bbea3abb8904a3c240641b7b06b757524db41a2f93340e4")
         self.assertEqual((len(p.STRUCTURAL_QUERIES),len(p.DEFINITION_QUERIES)),(46,1))
 
     def test_118_stale_provenance_rejected_before_connection(self):
@@ -2041,7 +2049,7 @@ class Step118Tests(unittest.TestCase):
                 self.assertEqual(op,"prior")
                 return p.validate_prior(fd,*values)
             try:
-                with contextlib.redirect_stdout(out),contextlib.redirect_stderr(err),patch.object(p.sys.stdin,"isatty",return_value=True),patch.object(err,"isatty",return_value=True),patch.object(p,"check_environment"),patch.object(p,"check_runtime"),patch.object(p,"check_ca",return_value="/synthetic"),patch.object(p,"provenance",return_value=current),patch.object(p,"bounded_open",side_effect=[123,124]),patch.object(p,"bounded_evidence",side_effect=prior_check),patch.object(p,"private_read",side_effect=[raw,statraw]),patch.object(p.os,"close"),patch.object(p.getpass,"getpass") as password,patch.object(p,"execute_collection") as execute,patch.object(p,"connect") as connect:
+                with contextlib.redirect_stdout(out),contextlib.redirect_stderr(err),patch.object(p.sys.stdin,"isatty",return_value=True),patch.object(err,"isatty",return_value=True),patch.object(p,"check_environment"),patch.object(p,"check_runtime"),patch.object(p,"check_ca",return_value="/synthetic"),patch.object(p,"provenance",return_value=current),patch.object(p,"source_digest",return_value=current["source_sha256"]),patch.object(p,"bounded_open",side_effect=[123,124]),patch.object(p,"bounded_evidence",side_effect=prior_check),patch.object(p,"private_read",side_effect=[raw,statraw]),patch.object(p.os,"close"),patch.object(p.getpass,"getpass") as password,patch.object(p,"execute_collection") as execute,patch.object(p,"connect") as connect:
                     self.assertEqual(p.main(args),1)
                     password.assert_not_called(); execute.assert_not_called(); connect.assert_not_called()
                 self.assertIn("inventory_drift",err.getvalue())
@@ -2232,5 +2240,278 @@ class Step124Tests(unittest.TestCase):
         d["publications"]=[record("publications",oid=19001,name="synthetic")]
         d["publication_schemas"]=[record("publication_schemas",publication=19001,schema="missing")]
         self.rejected_both(recount(d),"dependency_unresolved")
+
+
+class Step126Tests(unittest.TestCase):
+    """Synthetic, offline startup receipt and event-trigger gate regressions."""
+    code=Tests.code
+    structural=Step118Tests.structural
+    no_definition=Step118Tests.no_definition
+
+    def changed(self,**changes):
+        prov=deepcopy(PROV)
+        prov["startup_receipt"].update(changes)
+        prov["startup_receipt_sha256"]=p.sha(prov["startup_receipt"])
+        return prov
+
+    def blocked_connections(self,prov,code):
+        for phase in ("collect","verify"):
+            connector=Mock(side_effect=AssertionError("no connection"))
+            report=p.session_work(phase,TAG,PW,"/ca",FP,-1,(117,STAMP,TAG),Mock(),
+                                  "structural",prov,connector=connector)
+            connector.assert_not_called()
+            self.assertEqual(report["failure"],code)
+            self.assertFalse(report["connected"] or report["transaction_attempted"])
+            self.assertNotIn(PW,json.dumps(report))
+            with patch.object(p,"check_runtime") as runtime:
+                self.code(code,p.connect,TAG if phase=="collect" else TAG+"-verify",PW,"/ca",FP,prov)
+                runtime.assert_not_called()
+
+    def test_126_explicit_independent_flag_and_receipt_binding(self):
+        p.validate_startup_receipt(PROV)
+        for changes in ({"has_login_event":True},{"has_login_event":"false"},{"has_login_event":0},
+                {"has_login_event":None},{"database_oid":0},{"database_oid":True},
+                {"database_oid":2**32},{"direct_host":"synthetic.invalid"},{"project":"wrong"},
+                {"database":"other"},{"server_version":170011},{"provider_version":"other"},
+                {"query_inventory_sha256":FP},{"reviewed_commit":"f"*40},
+                {"source_sha256":FP},{"runtime_image":"sha256:"+"f"*64},
+                {"ca_sha256":"f"*64},{"server_baseline_sha256":"f"*64},
+                {"locale_sha256":FP},{"preload_sha256":FP},{"unexpected":"unreviewed"},
+                {"login_flag_evidence_sha256":""},{"quiet_window_evidence_sha256":"bad"},
+                {"quiet_window_evidence_sha256":STARTUP["login_flag_evidence_sha256"]}):
+            with self.subTest(keys=list(changes)):
+                self.blocked_connections(self.changed(**changes),"provenance_mismatch")
+        for key in ("startup_receipt","startup_receipt_sha256"):
+            d=deepcopy(PROV); del d[key]
+            self.blocked_connections(d,"provenance_mismatch")
+        d=deepcopy(PROV); d["startup_receipt_sha256"]="f"*64
+        self.blocked_connections(d,"provenance_mismatch")
+
+    def test_126_time_bounds_and_connection_reserve(self):
+        for changes in ({"observed_at_utc":(NOW+timedelta(seconds=10)).isoformat()},
+                {"observed_at_utc":(NOW-timedelta(minutes=2)).isoformat()},
+                {"quiet_start_utc":(NOW-timedelta(hours=2)).isoformat()},
+                {"quiet_end_utc":(NOW-timedelta(seconds=1)).isoformat()},
+                {"quiet_end_utc":(NOW+timedelta(hours=2)).isoformat()}):
+            with self.subTest(keys=list(changes)):
+                with patch.object(p,"utc_now",return_value=NOW):
+                    self.blocked_connections(self.changed(**changes),"evidence_expired")
+        for malformed in ("yesterday","2026-01-01T00:00:00","2026-01-01T00:00:00Z",True):
+            self.blocked_connections(self.changed(observed_at_utc=malformed),"provenance_mismatch")
+        end=p.utc_timestamp(STARTUP["quiet_end_utc"],"provenance_mismatch")
+        with patch.object(p,"utc_now",return_value=end-timedelta(seconds=30)):
+            for phase in ("collect","verify"):
+                connector=Mock()
+                report=p.session_work(phase,TAG,PW,"/ca",FP,-1,(117,STAMP,TAG),Mock(),
+                                      "structural",PROV,connector=connector)
+                connector.assert_not_called()
+                self.assertEqual(report["failure"],"evidence_expired")
+
+    def test_126_clock_expiry_after_runtime_checks_before_libpq(self):
+        driver=Mock()
+        end=p.utc_timestamp(STARTUP["quiet_end_utc"],"provenance_mismatch")
+        for tag in (TAG,TAG+"-verify"):
+            with patch.object(p,"utc_now",side_effect=[NOW,end]),patch.object(p,"check_environment"), \
+                 patch.object(p,"check_runtime",return_value=driver),patch.object(p,"check_ca",return_value="/synthetic"):
+                self.code("evidence_expired",p.connect,tag,PW,"/ca",FP,PROV)
+        driver.connect.assert_not_called()
+
+    def test_126_expiry_prevents_worker_launch_or_independent_connection(self):
+        end=p.utc_timestamp(STARTUP["quiet_end_utc"],"provenance_mismatch")
+        with patch.object(p,"utc_now",return_value=end),patch.object(p.multiprocessing,"get_context") as context:
+            result=p.supervise("collect",TAG,PW,"/ca",FP,-1,None,"structural",PROV)
+            context.assert_not_called()
+            self.assertFalse(result["start_sent"])
+            self.assertEqual(result["supervisor_failure"],"evidence_expired")
+        with private_folder() as (fd,path,_):
+            clock=Mock(return_value=NOW)
+            def supervisor(phase,*args):
+                self.assertEqual(phase,"collect")
+                result=make_phase("collect",TAG,fd)
+                clock.return_value=end
+                return result
+            supervise=Mock(side_effect=supervisor)
+            receipt=Mock()
+            with patch.object(p,"utc_now",clock):
+                self.assertFalse(p.execute_collection(PW,"/ca",FP,fd,TAG,"structural",PROV,
+                    supervisor=supervise,evidence=fake_evidence,receipt_sink=receipt))
+            self.assertEqual(supervise.call_count,1)
+            receipt.assert_not_called()
+            status=json.loads((path/"status.json").read_text())
+            self.assertEqual(status["status"],"HOLD")
+            self.assertIn("evidence_expired",status["failure_categories"])
+            self.assertFalse(status["exact_backend_absence_verified"])
+
+    def test_126_cli_blocks_missing_or_expired_receipt_before_password_and_start(self):
+        base=["--stage","structural","--project-id",p.PROJECT,"--separate-readonly-approval",
+            "--confirmed-trusted-runtime-and-egress","--confirmed-quiet-window",
+            "--confirmed-local-private-storage","--confirmed-structural-server-catalog-safety",
+            *PROFILE_ARGS,"--reviewed-commit",PROV["reviewed_commit"],
+            "--reviewed-source-sha256",PROV["source_sha256"],
+            "--reviewed-runtime-image",PROV["operator_reviewed_runtime_image"],
+            "--reviewed-server-version","170012","--reported-provider-version","17.12.0.002",
+            "--reviewed-server-baseline-sha256",FP,"--reviewed-locale-sha256",PROFILE_KW["locale_sha"],
+            "--reviewed-preload-sha256",PROFILE_KW["preload_sha"],
+            "--ca-file","/synthetic","--ca-sha256",FP,"--evidence-root","/synthetic"]
+        inputs=["--reviewed-startup-database-oid","500","--reviewed-login-event-flag","false",
+            "--reviewed-login-event-evidence-sha256",STARTUP["login_flag_evidence_sha256"],
+            "--reviewed-quiet-window-evidence-sha256",STARTUP["quiet_window_evidence_sha256"],
+            "--reviewed-baseline-observed-at-utc",STARTUP["observed_at_utc"],
+            "--reviewed-quiet-start-utc",STARTUP["quiet_start_utc"],
+            "--reviewed-quiet-end-utc",STARTUP["quiet_end_utc"],
+            "--reviewed-startup-receipt-sha256",p.sha(STARTUP)]
+        end=p.utc_timestamp(STARTUP["quiet_end_utc"],"provenance_mismatch")
+        for mode,extra in (("missing",[]),("expired",inputs),("password_expiry",inputs),
+                           ("late_expiry",inputs),("missing_flag",inputs[:2]+inputs[4:])):
+            with self.subTest(mode=mode):
+                out,err=io.StringIO(),io.StringIO()
+                clock=Mock(return_value=end if mode=="expired" else NOW)
+                handlers={sig:signal.getsignal(sig) for sig in (signal.SIGINT,signal.SIGTERM,signal.SIGALRM)}
+                def password():
+                    if mode=="password_expiry": clock.return_value=end
+                    return PW
+                def execute(*a,receipt_sink,**kw):
+                    receipt_sink(FP); return True
+                def close(fd):
+                    if mode=="late_expiry": clock.return_value=end
+                try:
+                    with contextlib.ExitStack() as stack:
+                        stack.enter_context(contextlib.redirect_stdout(out))
+                        stack.enter_context(contextlib.redirect_stderr(err))
+                        for obj,key,opts in (
+                            (p.sys.stdin,"isatty",{"return_value":True}),(err,"isatty",{"return_value":True}),
+                            (p,"check_environment",{}),(p,"check_runtime",{}),
+                            (p,"check_ca",{"return_value":"/synthetic"}),
+                            (p,"source_digest",{"return_value":PROV["source_sha256"]}),
+                            (p,"utc_now",{"side_effect":clock}),(p,"bounded_open",{"side_effect":[123,124]}),
+                            (p.os,"close",{"side_effect":close}),
+                            (p,"connect",{"side_effect":AssertionError})):
+                            stack.enter_context(patch.object(obj,key,**opts))
+                        cred=stack.enter_context(patch.object(p.getpass,"getpass",side_effect=lambda *_:password()))
+                        run=stack.enter_context(patch.object(p,"execute_collection",side_effect=execute))
+                        self.assertEqual(p.main(base+extra),1)
+                        if mode not in ("password_expiry","late_expiry"): cred.assert_not_called()
+                        if mode!="late_expiry": run.assert_not_called()
+                        p.connect.assert_not_called()
+                    self.assertIn("provenance_mismatch" if mode.startswith("missing") else "evidence_expired",
+                                  err.getvalue())
+                    self.assertNotIn("Private status receipt SHA-256",out.getvalue())
+                    self.assertNotIn(PW,out.getvalue()+err.getvalue())
+                finally:
+                    for sig,handler in handlers.items(): signal.signal(sig,handler)
+                    p.STOP_REQUESTED=False
+
+    def test_126_live_catalog_flag_and_oid_reconciled_before_source(self):
+        for field,value,code in (("has_login_event",True,"startup_unproven"),
+                                  ("oid",501,"server_baseline_mismatch")):
+            data=fixture(); data["database"][0][field]=value
+            for stage in ("structural","definition"):
+                conn=Fake(data=data)
+                self.code(code,self.structural,conn,stage=stage,
+                          approved_digest=p.inventory_digest(data),approved=True)
+                self.assertNotIn(p.QUERIES["routines"].sql,[q for q,_ in conn.calls])
+                self.no_definition(conn)
+                self.assertEqual(conn.calls[-1][0],p.ROLLBACK)
+            conn=Fake(data=data,tag=TAG+"-verify",pid=118)
+            self.code(code,p.verify_absence,conn,TAG,(117,STAMP,TAG),prov=PROV)
+            self.assertNotIn(p.ABSENT,[q for q,_ in conn.calls])
+            self.assertEqual(conn.calls[-1][0],p.ROLLBACK)
+
+    def event_fixture(self):
+        d=fixture()
+        d["types"].append(record("types",oid=3838,schema="pg_catalog",name="event_trigger",kind="p",category="P",
+            namespace=11,owner=10,defined=True,length="4",byval=True,input=3594,output=3595))
+        for oid,name,ret,args,strict in ((3594,"event_trigger_in",3838,"2275",False),
+                                         (3595,"event_trigger_out",2275,"3838",True)):
+            d["routine_catalog"].append(record("routine_catalog",oid=oid,schema="pg_catalog",name=name,
+                namespace=11,owner=10,language="internal",language_oid=12,kind="f",return_oid=ret,args=args,
+                nargs=1,strict=strict,internal_source=name,parallel="s",volatility="i",cost="1",rows="0"))
+        r=record("routines",oid=18001,schema="public",name="synthetic_event",owner=1,kind="f",language="plpgsql",
+            language_oid=16390,namespace=2200,args="",return_oid=3838,raw_source="synthetic-only",
+            volatility="v",parallel="u",cost="100",rows="0")
+        d["routines"].append(r)
+        d["routine_catalog"].append(record("routine_catalog",**r))
+        d["event_triggers"].append(record("event_triggers",oid=18000,name="disabled_synthetic",
+            event="login",enabled="D",owner=1,function=18001))
+        add_dep(d,"pg_event_trigger",18000,"pg_proc",18001,"n")
+        return recount(d)
+
+    def test_126_event_declaration_and_dependencies_before_source(self):
+        d=self.event_fixture()
+        p.review_event_trigger_functions(d)
+        # Verify the positive early inventory gate without invoking any function.
+        conn=Fake(data=d,tag=TAG+"-verify",pid=118)
+        p.verify_absence(conn,TAG,(117,STAMP,TAG),prov=PROV)
+        self.assertNotIn(p.QUERIES["routines"].sql,[q for q,_ in conn.calls])
+        self.no_definition(conn)
+        conn=Fake(data=d)
+        p.start_readonly(conn)
+        # Sentinel stops before routine text; positive gate must reach it.
+        original=p.query_metadata
+        def query(c,key,**kw):
+            if key=="routines": raise p.Blocked("evidence_failed")
+            return original(c,key,**kw)
+        with patch.object(p,"query_metadata",side_effect=query):
+            self.code("evidence_failed",p.collect_catalogs,conn,prov=PROV)
+        p.rollback(conn)
+        def find(d,key,oid): return next(x for x in d[key] if x["oid"]==oid)
+        changes=[
+            lambda d:d["event_triggers"][0].update(function=99999),
+            lambda d:d["routine_catalog"].remove(find(d,"routine_catalog",18001)),
+            lambda d:find(d,"routine_catalog",18001).update(return_oid=2279),
+            lambda d:find(d,"routine_catalog",18001).update(nargs=1,args="20"),
+            lambda d:find(d,"routine_catalog",18001).update(owner=99999),
+            lambda d:find(d,"routine_catalog",18001).update(namespace=99999),
+            lambda d:find(d,"routine_catalog",18001).update(language_oid=99999),
+            lambda d:find(d,"routine_catalog",18001).update(set_return=True),
+            lambda d:find(d,"types",3838).update(output=2293),
+            lambda d:find(d,"routine_catalog",3594).update(strict=True),
+            lambda d:d["dependencies"].pop(),
+            lambda d:d["dependencies"][-1].update(kind="a"),
+            lambda d:d["dependencies"].append(dict(d["dependencies"][-1])),
+            lambda d:add_dep(d,"pg_event_trigger",18002,"pg_proc",18001,"n"),
+            lambda d:add_dep(d,"pg_event_trigger",18000,"pg_extension",99999,"e"),
+            lambda d:d["event_triggers"][0].update(owner=16020)]
+        for i,mut in enumerate(changes):
+            with self.subTest(case=i):
+                d=self.event_fixture(); mut(d); recount(d)
+                for stage in ("structural","definition"):
+                    c=Fake(data=d)
+                    self.code("startup_unproven",self.structural,c,stage=stage,
+                              approved_digest=p.inventory_digest(d),approved=True)
+                    self.assertNotIn(p.QUERIES["routines"].sql,[q for q,_ in c.calls])
+                    self.no_definition(c)
+                    self.assertEqual(c.calls[-1][0],p.ROLLBACK)
+                c=Fake(data=d,tag=TAG+"-verify",pid=118)
+                self.code("startup_unproven",p.verify_absence,c,TAG,(117,STAMP,TAG),prov=PROV)
+                self.assertNotIn(p.ABSENT,[q for q,_ in c.calls])
+                self.assertEqual(c.calls[-1][0],p.ROLLBACK)
+
+    def test_126_prior_evidence_requires_current_bounded_receipt(self):
+        with private_folder() as (fd,path,_):
+            c=Fake(); report=p.session_work("collect",TAG,PW,"/ca",FP,fd,None,Mock(),"structural",PROV,
+                                           connector=lambda *a:c)
+            meta=json.loads((path/"metadata.private.json").read_text())
+            inv=report["inventory_sha256"]
+            collect=make_phase("collect",TAG,fd,write=False); collect["report"]=report
+            status={"run_id":TAG,"stage":"structural","project":p.PROJECT,"provenance":PROV,
+                    "time_utc":p.utc_now().isoformat(),"approved_prior_inventory_sha256":None,
+                    "collection":collect,"verification":make_phase("verify",TAG,fd),
+                    "cleanup_disposition":"EXACT_IDENTITY_ABSENT","requires_human_review":True,
+                    "status":"STRUCTURAL_PENDING_REVIEW","metadata_sha256":report["value"],
+                    "inventory_sha256":inv,"failure_categories":[],"cleanup_failure_categories":[],
+                    "exact_backend_absence_verified":True,"live_authorization_test_approved":False}
+            for target,value in ((None,None),("meta",(NOW-timedelta(minutes=2)).isoformat()),
+                                 ("status",(NOW+timedelta(hours=2)).isoformat()),
+                                 ("status",STARTUP["quiet_start_utc"])):
+                m,s=deepcopy(meta),deepcopy(status)
+                if target=="meta": m["time_utc"]=value
+                if target=="status": s["time_utc"]=value
+                raw=p.canon(m); md=hashlib.sha256(raw).hexdigest()
+                s["metadata_sha256"]=md; s["collection"]["report"]["value"]=md
+                statusraw=p.canon(s); sd=hashlib.sha256(statusraw).hexdigest()
+                with patch.object(p,"private_read",side_effect=[raw,statusraw]):
+                    if target is None: self.assertTrue(p.validate_prior(fd,TAG,inv,md,sd,PROV))
+                    else: self.code("inventory_drift",p.validate_prior,fd,TAG,inv,md,sd,PROV)
 
 if __name__=="__main__": unittest.main()
