@@ -28,6 +28,8 @@ import warnings
 
 from dataclasses import dataclass
 from contextlib import contextmanager
+from contextvars import ContextVar
+from functools import wraps
 from types import MappingProxyType
 
 RPC_SIGNATURE = "public.hg_admin_change_authorization(uuid,text,text,text,text,bigint,text)"
@@ -56,9 +58,8 @@ ROUTINES = TARGETS + """, routines AS (
  UNION SELECT e.evtfoid FROM pg_catalog.pg_event_trigger e
 )"""
 # Exact fingerprint construction from the reviewed rollback runner.
-FINGERPRINT = """pg_catalog.encode(pg_catalog.sha256(pg_catalog.convert_to(
-      pg_catalog.jsonb_build_array(r.definition, r.proowner, r.proconfig, r.acl)::text,
-      'UTF8')), 'hex')"""
+FINGERPRINT_INPUT = "pg_catalog.jsonb_build_array(r.definition, r.proowner, r.proconfig, r.acl)::text"
+FINGERPRINT = f"pg_catalog.encode(pg_catalog.sha256(pg_catalog.convert_to({FINGERPRINT_INPUT}, 'UTF8')), 'hex')"
 
 @dataclass(frozen=True)
 class Query:
@@ -75,6 +76,13 @@ def spec(sql, fields, minimum=0, maximum=2048, key_count=1, *, duplicate_full_ro
     return Query(sql.strip() + f"\nLIMIT {maximum + 1}",
                  tuple(tuple(f.split(':')) for f in fields.split()),
                  minimum, maximum, key_count, duplicate_full_rows)
+
+# Exact candidate profile; the managed build-to-number mapping requires
+# independent operator review. No range, auto-discovery or PG16 fallback.
+SERVER_PROFILE = "postgresql-17.12-linux-amd64-v3"
+SERVER_VERSION = 170012
+REPORTED_PROVIDER_VERSION = "17.12.0.002"
+MAINTAIN_ROLE_OID = 6337
 
 STRUCTURAL_QUERIES = MappingProxyType({
     "rpc": spec(f"""
@@ -136,8 +144,12 @@ SELECT r.oid::bigint,t.oid::bigint,
 FROM pg_catalog.pg_roles r CROSS JOIN pg_catalog.pg_roles t ORDER BY 1,2
 """, "role:i target:i member:b inherit:b set_role:b admin:b", 9, 65536, 2),
     "database": spec("""
-SELECT d.oid::bigint,d.datdba::bigint FROM pg_catalog.pg_database d WHERE d.datname=current_database()
-""", "oid:i owner:i", 1, 1),
+SELECT d.oid::bigint,d.datdba::bigint,d.dathasloginevt,d.datlocprovider::text,
+ d.datcollate::text,d.datctype::text,d.datlocale,d.daticurules,d.datcollversion,
+ c.oid::bigint,c.collname::text,c.collnamespace::bigint,c.collowner::bigint,c.collprovider::text
+FROM pg_catalog.pg_database d CROSS JOIN pg_catalog.pg_collation c
+WHERE d.datname=current_database() AND c.oid=100
+""", "oid:i owner:i has_login_event:b locale_provider:s collate:s ctype:s locale:?s icu_rules:?s coll_version:?s default_collation_oid:i default_collation_name:s default_collation_namespace:i default_collation_owner:i default_collation_provider:s", 1, 1),
     "graph_counts": spec(TARGETS + """
 SELECT (SELECT count(*) FROM pg_catalog.pg_roles),
  (SELECT count(*) FROM pg_catalog.pg_auth_members),
@@ -163,8 +175,22 @@ SELECT (SELECT count(*) FROM pg_catalog.pg_roles),
  (SELECT count(*) FROM pg_catalog.pg_publication),
  (SELECT count(*) FROM pg_catalog.pg_publication_rel),
  (SELECT count(*) FROM pg_catalog.pg_publication_namespace),
- (SELECT count(*) FROM pg_catalog.pg_shdepend WHERE dbid=0 OR dbid=(SELECT oid FROM pg_catalog.pg_database WHERE datname=current_database()))
-""", "roles:i memberships:i dependencies:i types:i routine_catalog:i relation_catalog:i casts:i foreign_tables:i inheritance:i constraints:i indexes:i triggers:i rules:i policies:i event_triggers:i extensions:i foreign_servers:i sequence_catalog:i namespaces:i languages:i index_catalog:i publications:i publication_relations:i publication_schemas:i shared_dependencies:i", 1, 1),
+ (SELECT count(*) FROM pg_catalog.pg_shdepend WHERE dbid=0 OR dbid=(SELECT oid FROM pg_catalog.pg_database WHERE datname=current_database())),
+ (SELECT count(*) FROM pg_catalog.pg_subscription s WHERE s.subdbid=(SELECT oid FROM pg_catalog.pg_database WHERE datname=current_database()))
+""", "roles:i memberships:i dependencies:i types:i routine_catalog:i relation_catalog:i casts:i foreign_tables:i inheritance:i constraints:i indexes:i triggers:i rules:i policies:i event_triggers:i extensions:i foreign_servers:i sequence_catalog:i namespaces:i languages:i index_catalog:i publications:i publication_relations:i publication_schemas:i shared_dependencies:i subscriptions:i", 1, 1),
+    "event_triggers": spec("""
+SELECT e.oid::bigint,e.evtname::text,e.evtevent::text,e.evtenabled::text,
+ e.evtfoid::bigint,e.evttags::text,e.evtowner::bigint FROM pg_catalog.pg_event_trigger e ORDER BY 1
+""", "oid:i name:s event:s enabled:s function:i tags:?s owner:i"),
+    "preload": spec("""
+SELECT pg_catalog.current_setting('shared_preload_libraries'),
+ pg_catalog.current_setting('session_preload_libraries'),
+ pg_catalog.current_setting('local_preload_libraries')
+""", "shared:s session:s local:s", 1, 1),
+    "subscriptions": spec("""
+SELECT s.oid::bigint,s.subname::text,s.subenabled,s.subfailover FROM pg_catalog.pg_subscription s
+JOIN pg_catalog.pg_database d ON d.oid=s.subdbid WHERE d.datname=current_database() ORDER BY 1
+""", "oid:i name:s enabled:b failover:b"),
     "memberships": spec("""
 SELECT m.roleid::bigint,m.member::bigint,m.grantor::bigint,
  m.admin_option,m.inherit_option,m.set_option
@@ -180,12 +206,12 @@ FROM targets t JOIN pg_catalog.pg_class c ON c.oid=t.oid
     "columns": spec(TARGETS + """
 SELECT t.name,a.attnum::int,a.attname::text,a.atttypid::bigint,
  a.atttypmod::text,a.attnotnull,
- a.attidentity::text,a.attgenerated::text,a.attacl::text,
+ a.attidentity::text,a.attgenerated::text,a.attacl::text,a.attcollation::bigint,
  d.adbin::text,coalesce(d.oid,0)::bigint
 FROM targets t JOIN pg_catalog.pg_attribute a ON a.attrelid=t.oid
  LEFT JOIN pg_catalog.pg_attrdef d ON d.adrelid=a.attrelid AND d.adnum=a.attnum
 WHERE a.attnum>0 AND NOT a.attisdropped ORDER BY 1,2
-""", "relation:s number:i name:s type_oid:i typmod:s not_null:b identity:s generated:s acl:?s expression:?s default_oid:i", 10, 2048, 2),
+""", "relation:s number:i name:s type_oid:i typmod:s not_null:b identity:s generated:s acl:?s collation:i expression:?s default_oid:i", 10, 2048, 2),
     "types": spec(TARGETS + """
 SELECT y.oid::bigint,n.nspname::text,y.typname::text,y.typtype::text,
  y.typcategory::text,y.typbasetype::bigint,y.typelem::bigint,
@@ -261,10 +287,10 @@ FROM pg_catalog.pg_index i ORDER BY 1
  UNION SELECT conrelid FROM pg_catalog.pg_constraint WHERE confrelid IN (SELECT oid FROM targets)
  UNION SELECT confrelid FROM pg_catalog.pg_constraint WHERE conrelid IN (SELECT oid FROM targets) AND confrelid<>0
 )
-SELECT a.attrelid::bigint,a.attnum::int,a.atttypid::bigint,a.attidentity::text
+SELECT a.attrelid::bigint,a.attnum::int,a.atttypid::bigint,a.attidentity::text,a.attcollation::bigint
 FROM pg_catalog.pg_attribute a JOIN endpoints e ON e.oid=a.attrelid
 WHERE a.attnum>0 AND NOT a.attisdropped ORDER BY 1,2
-""", "relation:i column:i type:i identity:s", 10, 8192, 2),
+""", "relation:i column:i type:i identity:s collation:i", 10, 8192, 2),
     "triggers": spec(TARGETS + """
 SELECT g.oid::bigint,t.name,g.tgname::text,g.tgfoid::bigint,g.tgenabled::text,
  g.tgisinternal,g.tgdeferrable,g.tginitdeferred,g.tgqual::text,
@@ -281,27 +307,11 @@ SELECT p.oid::bigint,t.name,p.polname::text,p.polcmd::text,p.polpermissive,
  p.polroles::text,p.polqual::text,p.polwithcheck::text
 FROM pg_catalog.pg_policy p JOIN targets t ON t.oid=p.polrelid ORDER BY 1
 """, "oid:i relation:s name:s command:s permissive:b roles:s using:?s check:?s"),
-    "routines": spec(ROUTINES + """
-SELECT p.oid::bigint,n.nspname::text,p.proname::text,p.prokind::text,
- p.proowner::bigint,l.lanname::text,p.provolatile::text,p.prosecdef,p.proconfig::text,
- p.prosrc,p.probin,p.prosqlbody::text,p.proargdefaults::text,p.proargtypes::text,
- p.proallargtypes::text,p.prorettype::bigint,p.proargmodes::text,
- p.proargnames::text,p.procost::text,p.prorows::text,p.prosupport::oid::bigint,p.protrftypes::text,p.proleakproof,
- p.pronamespace::bigint,p.prolang::bigint,p.proisstrict,p.proretset,p.proparallel::text,
- p.provariadic::bigint,p.pronargs::int,p.pronargdefaults::int
-FROM routines r JOIN pg_catalog.pg_proc p ON p.oid=r.oid
- JOIN pg_catalog.pg_namespace n ON n.oid=p.pronamespace
- JOIN pg_catalog.pg_language l ON l.oid=p.prolang ORDER BY 1
-""", "oid:i schema:s name:s kind:s owner:i language:s volatility:s definer:b config:?s raw_source:s raw_binary:?s raw_sql_body:?s raw_defaults:?s args:s all_args:?s return_oid:i modes:?s arg_names:?s cost:s rows:s support:i transforms:?s leakproof:b namespace:i language_oid:i strict:b set_return:b parallel:s variadic:i nargs:i defaults:i", 1),
-    "event_triggers": spec("""
-SELECT e.oid::bigint,e.evtname::text,e.evtevent::text,e.evtenabled::text,
- e.evtfoid::bigint,e.evttags::text FROM pg_catalog.pg_event_trigger e ORDER BY 1
-""", "oid:i name:s event:s enabled:s function:i tags:?s"),
     "inheritance": spec(TARGETS + """
 SELECT i.inhrelid::bigint,i.inhparent::bigint,i.inhseqno::int,i.inhdetachpending
 FROM pg_catalog.pg_inherits i ORDER BY 1,2,3
 """, "child:i parent:i seq:i detach_pending:b", key_count=3),
-    # PG16 recordMultipleDependencies permits identical pg_depend entries.
+    # PG16/17 recordMultipleDependencies permits identical pg_depend entries.
     # Retain all physical rows for count/receipt reconciliation; only this
     # complete seven-field key can repeat. Relationship analysis uses sets.
     "dependencies": spec("""
@@ -326,11 +336,6 @@ FROM pg_catalog.pg_foreign_server s JOIN pg_catalog.pg_foreign_data_wrapper f ON
     "foreign_tables": spec("""
 SELECT f.ftrelid::bigint,f.ftserver::bigint FROM pg_catalog.pg_foreign_table f ORDER BY 1
 """, "relation:i server:i", 0, 8192),
-    "preload": spec("""
-SELECT pg_catalog.current_setting('shared_preload_libraries'),
- pg_catalog.current_setting('session_preload_libraries'),
- pg_catalog.current_setting('local_preload_libraries')
-""", "shared:s session:s local:s", 1, 1),
     "publications": spec("""
 SELECT p.oid::bigint,p.pubname::text,p.puballtables,p.pubinsert,p.pubupdate,p.pubdelete,p.pubtruncate,p.pubviaroot
 FROM pg_catalog.pg_publication p ORDER BY 1
@@ -345,10 +350,6 @@ SELECT p.pnpubid::bigint,n.nspname::text FROM pg_catalog.pg_publication_namespac
 JOIN pg_catalog.pg_namespace n ON n.oid=p.pnnspid
 ORDER BY 1,2
 """, "publication:i schema:s", key_count=2),
-    "subscriptions": spec("""
-SELECT s.oid::bigint,s.subname::text,s.subenabled FROM pg_catalog.pg_subscription s
-JOIN pg_catalog.pg_database d ON d.oid=s.subdbid WHERE d.datname=current_database() ORDER BY 1
-""", "oid:i name:s enabled:b"),
     "target_acl": spec(TARGETS + """, raw_acl AS (
  SELECT t.name AS relation,'table'::text AS scope,0 AS col,
   coalesce(c.relacl,pg_catalog.acldefault('r',c.relowner)) AS acl
@@ -389,6 +390,7 @@ SELECT t.name,r.oid::bigint,pg_catalog.has_schema_privilege(r.oid,t.namespace_oi
  pg_catalog.has_table_privilege(r.oid,t.oid,'TRUNCATE'),
  pg_catalog.has_table_privilege(r.oid,t.oid,'REFERENCES'),
  pg_catalog.has_table_privilege(r.oid,t.oid,'TRIGGER'),
+ pg_catalog.has_table_privilege(r.oid,t.oid,'MAINTAIN'),
  pg_catalog.has_schema_privilege(r.oid,t.namespace_oid,'CREATE'),
  pg_catalog.has_schema_privilege(r.oid,t.namespace_oid,'USAGE WITH GRANT OPTION'),
  pg_catalog.has_schema_privilege(r.oid,t.namespace_oid,'CREATE WITH GRANT OPTION'),
@@ -398,9 +400,10 @@ SELECT t.name,r.oid::bigint,pg_catalog.has_schema_privilege(r.oid,t.namespace_oi
  pg_catalog.has_table_privilege(r.oid,t.oid,'DELETE WITH GRANT OPTION'),
  pg_catalog.has_table_privilege(r.oid,t.oid,'TRUNCATE WITH GRANT OPTION'),
  pg_catalog.has_table_privilege(r.oid,t.oid,'REFERENCES WITH GRANT OPTION'),
- pg_catalog.has_table_privilege(r.oid,t.oid,'TRIGGER WITH GRANT OPTION')
+ pg_catalog.has_table_privilege(r.oid,t.oid,'TRIGGER WITH GRANT OPTION'),
+ pg_catalog.has_table_privilege(r.oid,t.oid,'MAINTAIN WITH GRANT OPTION')
 FROM targets t CROSS JOIN pg_catalog.pg_roles r ORDER BY 1,2
-""", "relation:s role:i usage:b select:b insert:b update:b delete:b truncate:b references:b trigger:b create:b usage_grant:b create_grant:b select_grant:b insert_grant:b update_grant:b delete_grant:b truncate_grant:b references_grant:b trigger_grant:b", 30, 8192, 2),
+""", "relation:s role:i usage:b select:b insert:b update:b delete:b truncate:b references:b trigger:b maintain:b create:b usage_grant:b create_grant:b select_grant:b insert_grant:b update_grant:b delete_grant:b truncate_grant:b references_grant:b trigger_grant:b maintain_grant:b", 30, 8192, 2),
     "column_rights": spec(TARGETS + """
 SELECT t.name,r.oid::bigint,a.attnum::int,
  pg_catalog.has_column_privilege(r.oid,t.oid,a.attnum,'SELECT'),
@@ -437,6 +440,18 @@ WHERE n.nspname='pg_catalog' AND c.relname IN
  'pg_event_trigger','pg_extension','pg_cast','pg_operator','pg_opclass','pg_collation','pg_language','pg_authid','pg_tablespace','pg_namespace')
 ORDER BY 1
 """, "name:s oid:i", 18, 18),
+    "routines": spec(ROUTINES + """
+SELECT p.oid::bigint,n.nspname::text,p.proname::text,p.prokind::text,
+ p.proowner::bigint,l.lanname::text,p.provolatile::text,p.prosecdef,p.proconfig::text,
+ p.prosrc,p.probin,p.prosqlbody::text,p.proargdefaults::text,p.proargtypes::text,
+ p.proallargtypes::text,p.prorettype::bigint,p.proargmodes::text,
+ p.proargnames::text,p.procost::text,p.prorows::text,p.prosupport::oid::bigint,p.protrftypes::text,p.proleakproof,
+ p.pronamespace::bigint,p.prolang::bigint,p.proisstrict,p.proretset,p.proparallel::text,
+ p.provariadic::bigint,p.pronargs::int,p.pronargdefaults::int
+FROM routines r JOIN pg_catalog.pg_proc p ON p.oid=r.oid
+ JOIN pg_catalog.pg_namespace n ON n.oid=p.pronamespace
+ JOIN pg_catalog.pg_language l ON l.oid=p.prolang ORDER BY 1
+""", "oid:i schema:s name:s kind:s owner:i language:s volatility:s definer:b config:?s raw_source:s raw_binary:?s raw_sql_body:?s raw_defaults:?s args:s all_args:?s return_oid:i modes:?s arg_names:?s cost:s rows:s support:i transforms:?s leakproof:b namespace:i language_oid:i strict:b set_return:b parallel:s variadic:i nargs:i defaults:i", 1),
     "activity": spec("""
 SELECT coalesce(a.backend_type,'unknown'),coalesce(a.state,'unknown'),count(*)
 FROM pg_catalog.pg_stat_activity a WHERE a.datname=current_database()
@@ -454,8 +469,8 @@ WITH r AS MATERIALIZED (
  pg_catalog.pg_get_functiondef(p.oid) AS definition
  FROM pg_catalog.pg_proc p WHERE p.oid=pg_catalog.to_regprocedure('{RPC_SIGNATURE}') AND p.prokind='f'
 )
-SELECT r.oid::bigint,r.definition,{FINGERPRINT},r.proowner::bigint,r.proconfig::text,r.acl::text FROM r
-""", "oid:i definition:s fingerprint:s owner:i config:?s acl:s", 1, 1),
+SELECT r.oid::bigint,r.definition,{FINGERPRINT},r.proowner::bigint,r.proconfig::text,r.acl::text,{FINGERPRINT_INPUT} FROM r
+""", "oid:i definition:s fingerprint:s owner:i config:?s acl:s fingerprint_input:s", 1, 1),
 })
 # Union for offline fixture inspection only; dispatch is stage-specific.
 QUERIES = MappingProxyType({**STRUCTURAL_QUERIES, **DEFINITION_QUERIES})
@@ -466,14 +481,16 @@ HOST = f"db.{PROJECT}.supabase.co"
 LOCK = Path("/opt/hg-reviewed-runtime/requirements-live.lock")
 LOCK_SHA = "e1241b65be82b20333f796a1322d044a1fea70a54ae1fed0c4c68f8e491ed090"
 SESSION_OPTIONS = ("-c statement_timeout=35000 -c lock_timeout=3000 "
-                   "-c idle_in_transaction_session_timeout=45000 "
+                   "-c idle_in_transaction_session_timeout=45000 -c transaction_timeout=48000 "
                    "-c TimeZone=UTC -c DateStyle=ISO,YMD -c search_path=pg_catalog "
                    "-c default_transaction_read_only=on")
 VERIFY_OPTIONS = SESSION_OPTIONS.replace("statement_timeout=35000", "statement_timeout=1000").replace(
-    "lock_timeout=3000", "lock_timeout=500").replace("idle_in_transaction_session_timeout=45000", "idle_in_transaction_session_timeout=3000")
+    "lock_timeout=3000", "lock_timeout=500").replace("idle_in_transaction_session_timeout=45000", "idle_in_transaction_session_timeout=3000").replace(
+    "transaction_timeout=48000", "transaction_timeout=4000")
 SETTINGS = """SELECT current_user,session_user,current_database(),
  pg_catalog.current_setting('statement_timeout'),pg_catalog.current_setting('lock_timeout'),
  pg_catalog.current_setting('idle_in_transaction_session_timeout'),
+ pg_catalog.current_setting('transaction_timeout'),pg_catalog.current_setting('event_triggers'),
  pg_catalog.current_setting('application_name'),pg_catalog.current_setting('TimeZone'),
  pg_catalog.current_setting('DateStyle'),pg_catalog.current_setting('search_path'),
  pg_catalog.current_setting('default_transaction_read_only'),
@@ -482,7 +499,11 @@ SETTINGS = """SELECT current_user,session_user,current_database(),
 IDENTITY = """SELECT pid,backend_start,application_name FROM pg_catalog.pg_stat_activity
  WHERE pid=pg_catalog.pg_backend_pid()"""
 TX_STATE = """SELECT pg_catalog.current_setting('transaction_read_only'),
- pg_catalog.current_setting('transaction_isolation'), current_user, session_user"""
+ pg_catalog.current_setting('transaction_isolation'), current_user, session_user,
+ pg_catalog.current_setting('statement_timeout'),pg_catalog.current_setting('lock_timeout'),
+ pg_catalog.current_setting('idle_in_transaction_session_timeout'),pg_catalog.current_setting('transaction_timeout'),
+ pg_catalog.current_setting('event_triggers'),pg_catalog.current_setting('server_version_num'),
+ pg_catalog.current_setting('default_transaction_read_only'),pg_catalog.current_setting('search_path')"""
 BEGIN = "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY"
 ROLLBACK = "ROLLBACK"
 ABSENT = """SELECT count(*) FROM pg_catalog.pg_stat_activity
@@ -495,11 +516,17 @@ ABSENCE_SECONDS = 8
 VERIFY_PHASE_SECONDS = 18
 EVIDENCE_SECONDS = 10
 POLL_SECONDS = .25
+# Conservatively require the existing baseline and quiet-window approval to
+# cover both phases. No clock skew or future observation grace is accepted.
+EVIDENCE_MAX_AGE_SECONDS = 3600
+COLLECT_RESERVE_SECONDS = PHASE_SECONDS + VERIFY_PHASE_SECONDS + EVIDENCE_SECONDS + 2*STOP_GRACE
+VERIFY_RESERVE_SECONDS = VERIFY_PHASE_SECONDS + EVIDENCE_SECONDS + STOP_GRACE
+EVENT_TRIGGER_TYPE_OID = 3838
 MAX_PACKET = 4096
 MAX_FIELD_BYTES = 128 * 1024
 MAX_EVIDENCE_BYTES = 32 * 1024 * 1024
 HEX = re.compile(r"[0-9a-f]{64}")
-TAG = re.compile(r"hg-preflight97-[0-9a-f]{32}(?:-verify)?")
+TAG = re.compile(r"hg-preflight128-[0-9a-f]{32}(?:-verify)?")
 CODES = frozenset({
     "approval_required", "unsafe_environment", "runtime_mismatch", "ca_invalid",
     "connection_failed", "connection_mismatch", "state_mismatch", "settings_mismatch",
@@ -509,7 +536,9 @@ CODES = frozenset({
     "worker_timeout", "worker_protocol", "worker_failed", "evidence_failed",
     "operator_interrupted", "credentials_unavailable", "inventory_drift",
     "deparse_unproven", "dependency_unresolved", "privilege_incomplete",
-    "provenance_mismatch", "deadline_exceeded", "evidence_unavailable"
+    "provenance_mismatch", "deadline_exceeded", "evidence_unavailable",
+    "startup_unproven", "server_baseline_mismatch", "collation_unresolved", "replication_unresolved",
+    "evidence_expired"
 })
 
 class Blocked(Exception):
@@ -622,11 +651,13 @@ def one(conn, sql, state, params=None):
     require((sql == ABSENT and isinstance(params,tuple) and len(params)==3)
             or (sql != ABSENT and params is None), "query_not_allowed")
     require_state(conn,state)
+    check_freshness()
     try:
         cur = conn.execute(sql) if params is None else conn.execute(sql,params)
         rows = cur.fetchmany(2)
     except Exception as exc:
         raise QueryIssue("query_failed", "control_query", safe_sqlstate(exc)) from None
+    check_freshness()
     require_state(conn,state)
     require(isinstance(rows,(list,tuple)) and len(rows)==1
             and isinstance(rows[0],(list,tuple)), "result_invalid")
@@ -637,16 +668,38 @@ def check_connection(conn, tag):
             == (HOST,5432,"postgres","postgres")
             and conn.pgconn.ssl_in_use is True, "connection_mismatch")
     require_state(conn,0)
-    # Server version 16 is the only catalog layout covered by this draft.
+    # The handshake is checked before the first application SQL. Login
+    # hooks run earlier; separate preconnect evidence is mandatory.
     version = conn.info.server_version
-    require(type(version) is int and 160000 <= version < 170000, "unsupported_server")
+    require(type(version) is int and version == SERVER_VERSION, "unsupported_server")
     row = one(conn,SETTINGS,0)
     require(row == (("postgres","postgres","postgres") +
-                    (("1s","500ms","3s") if tag.endswith("-verify") else ("35s","3s","45s")) + (tag,"UTC","ISO, YMD","pg_catalog","on","on",str(version))),
+                    session_limits(tag.endswith("-verify")) + ("on",tag,"UTC","ISO, YMD","pg_catalog","on","on",str(version))),
             "settings_mismatch")
     return version
 
-def connect(tag, password, ca, ca_sha):
+def session_limits(verify=False):
+    return ("1s","500ms","3s","4s") if verify else ("35s","3s","45s","48s")
+
+
+_FRESHNESS=ContextVar("preflight_freshness",default=None)
+
+
+def freshness_context(fn):
+    @wraps(fn)
+    def guarded(*args,**kwargs):
+        if _FRESHNESS.get() is not None:
+            return fn(*args,**kwargs)
+        token=_FRESHNESS.set([None])
+        try: return fn(*args,**kwargs)
+        finally: _FRESHNESS.reset(token)
+    return guarded
+
+
+@freshness_context
+def connect(tag, password, ca, ca_sha, prov):
+    require_profile(prov)
+    require(ca_sha==prov["ca_sha256"],"provenance_mismatch")
     require(bool(TAG.fullmatch(tag)) and isinstance(password,str) and bool(password),
             "credentials_unavailable")
     check_environment(os.environ)
@@ -654,6 +707,7 @@ def connect(tag, password, ca, ca_sha):
     rootcert = check_ca(ca,ca_sha)
     # No user DSN. All connection parameters fixed except private password
     # and independently fingerprinted CA. No fallback to a libpq passfile.
+    require_profile(prov,minimum_remaining=VERIFY_RESERVE_SECONDS if tag.endswith("-verify") else COLLECT_RESERVE_SECONDS)
     try:
         return psycopg.connect(host=HOST,port=5432,dbname="postgres",user="postgres",
             password=password,sslmode="verify-full",sslrootcert=rootcert,
@@ -686,16 +740,21 @@ def read_identity(conn,tag):
             "identity_invalid")
     return validate_identity((row[0],row[1].isoformat(),row[2]),tag)
 
-def start_readonly(conn):
+def check_tx_settings(conn, *, verify=False):
+    require(one(conn,TX_STATE,2)==("on","repeatable read","postgres","postgres",
+        *session_limits(verify),"on",str(SERVER_VERSION),"on","pg_catalog"),"state_mismatch")
+
+
+def start_readonly(conn, *, verify=False):
     require_state(conn,0)
+    check_freshness()
     try:
         cur=conn.execute(BEGIN)
     except Exception:
         raise Blocked("query_failed") from None
     require(cur.statusmessage=="BEGIN","state_mismatch")
     require_state(conn,2)
-    require(one(conn,TX_STATE,2)==("on","repeatable read","postgres","postgres"),
-            "state_mismatch")
+    check_tx_settings(conn,verify=verify)
 
 def rollback(conn):
     # Always a NEW command; do not presume an error or close acknowledged it.
@@ -743,21 +802,24 @@ def validated_rows(rows,q):
         result.append(record)
     return result
 
-def query_metadata(conn,key,*,definition_gate=None):
+def query_metadata(conn,key,*,definition_gate=None,verify=False):
     registry=STRUCTURAL_QUERIES if definition_gate is None else DEFINITION_QUERIES
     require(type(key) is str and key in registry,"query_not_allowed")
     if definition_gate is not None:
         require(type(definition_gate) is DefinitionGate and definition_gate.connection_id==id(conn), "deparse_unproven")
     require_state(conn,2)
-    require(one(conn,TX_STATE,2)==("on","repeatable read","postgres","postgres"),
-            "state_mismatch")
+    check_tx_settings(conn,verify=verify)
     q=registry[key]
+    check_freshness()
     try:
         rows=conn.execute(q.sql).fetchmany(q.maximum+1)
     except Exception as exc:
         raise QueryIssue("query_failed", "catalog_query", safe_sqlstate(exc)) from None
     require_state(conn,2)
-    return validated_rows(rows,q)
+    check_tx_settings(conn,verify=verify)
+    result=validated_rows(rows,q)
+    check_freshness()
+    return result
 
 REQUIRED_COLUMNS = {
     "auth.users": "id aud role email email_confirmed_at created_at updated_at",
@@ -774,7 +836,7 @@ REQUIRED_COLUMNS = {
 
 EXPECTED_ROLES = frozenset(("postgres","anon","authenticated","authenticator","service_role"))
 PROHIBITED = ("anon","authenticated")
-# PostgreSQL 16 fixed relation OIDs (catalog headers); do not accept a self-consistent
+# PostgreSQL 17 fixed relation OIDs (catalog headers); do not accept a self-consistent
 # but relabeled dependency graph. Public namespace may be recreated and is
 # resolved by independently collected name/OID, never assumed pinned.
 CATALOG_OIDS = MappingProxyType({
@@ -807,9 +869,12 @@ def sha(value):
     return hashlib.sha256(canon(value)).hexdigest()
 
 def query_digest():
-    return sha({k:{"sql":q.sql,"fields":q.fields,"min":q.minimum,"max":q.maximum,"key":q.key_count,
-                   "duplicate_full_rows":q.duplicate_full_rows}
-                for k,q in QUERIES.items()})
+    return sha({"profile":SERVER_PROFILE,"structural_order":list(STRUCTURAL_QUERIES),
+                "queries":{k:{"sql":q.sql,"fields":q.fields,"min":q.minimum,"max":q.maximum,
+                              "key":q.key_count,"duplicate_full_rows":q.duplicate_full_rows}
+                           for k,q in QUERIES.items()},
+                "controls":[SETTINGS,IDENTITY,BEGIN,TX_STATE,ROLLBACK,ABSENT],
+                "session_options":[SESSION_OPTIONS,VERIFY_OPTIONS]})
 
 def inventory_digest(data):
     # Activity is intentionally not stable across independent sessions; a
@@ -829,10 +894,10 @@ def closure(start,edges):
 # Strict PostgreSQL aclitem[] text decoder. No evaluation of identifiers.
 # Array-level escaping is distinct from SQL-identifier quoting in aclitems.
 ACL_LETTERS={"a":"insert","r":"select","w":"update","d":"delete","D":"truncate",
-             "x":"references","t":"trigger","X":"execute","U":"usage","C":"create"}
-def normalized_acl_text(raw,names,allowed):
+             "x":"references","t":"trigger","m":"maintain","X":"execute","U":"usage","C":"create"}
+def acl_array_items(raw):
     require(type(raw) is str and raw.startswith("{") and raw.endswith("}"),"privilege_incomplete")
-    if raw=="{}": return set()
+    if raw=="{}": return []
     tokens=[]; i=1; end=len(raw)-1
     while i<end:
         token=""
@@ -850,6 +915,10 @@ def normalized_acl_text(raw,names,allowed):
         tokens.append(token)
         if i<end:
             require(raw[i]=="," and i+1<end,"privilege_incomplete"); i+=1
+    return tokens
+
+def normalized_acl_text(raw,names,allowed):
+    tokens=acl_array_items(raw)
     # A quoted identifier may contain equals, slash, comma or doubled quotes.
     ident=r'(?:[^"=/]+|"(?:[^"]|"")*")'
     item=re.compile(r'('+ident+r')?=([a-zA-Z*]*)/('+ident+r')')
@@ -886,9 +955,13 @@ def privilege_analysis(data):
     role_ids=set(role_by_id)
     require(len(roles)==len(role_by_id)==len(data["roles"])
             and EXPECTED_ROLES|{rpc["owner"],"pg_database_owner","pg_read_all_data","pg_write_all_data",
-                "pg_execute_server_program","pg_read_server_files","pg_write_server_files"}<=roles.keys()
+                "pg_execute_server_program","pg_read_server_files","pg_write_server_files","pg_maintain"}<=roles.keys()
             and roles[rpc["owner"]]["oid"]==rpc["owner_oid"]
             and rpc["schema_owner"] in role_ids,"privilege_incomplete")
+    maintain=roles["pg_maintain"]
+    require(maintain["oid"]==MAINTAIN_ROLE_OID and maintain["inherit"] is True
+            and not any(maintain[k] for k in ("super","login","create_role","create_db","replication","bypass_rls")),
+            "privilege_incomplete")
     require(len(data["rpc_acl"])==rpc["acl_count"] and
             len(data["schema_acl"])==rpc["schema_acl_count"],"privilege_incomplete")
     for key,legal in (("rpc_acl",{"EXECUTE"}),("schema_acl",{"USAGE","CREATE"})):
@@ -916,7 +989,7 @@ def privilege_analysis(data):
     members.setdefault(db_owner,set()).add(implicit)
     inherit.setdefault(db_owner,set()).add(implicit)
     sets.setdefault(db_owner,set()).add(implicit)
-    # PostgreSQL 16 membership-edge INHERIT/SET flags (not only rolinherit).
+    # PostgreSQL 17 membership-edge INHERIT/SET flags (not only rolinherit).
     # Superuser attributes are not inherited. Owner ability to regrant is
     # reported separately, not assumed to imply current ordinary EXECUTE.
     result={}
@@ -973,7 +1046,7 @@ def privilege_analysis(data):
         sensitive={"pg_execute_server_program","pg_read_server_files","pg_write_server_files",
                    "pg_read_all_data","pg_write_all_data","pg_database_owner","pg_signal_backend",
                    "pg_monitor","pg_read_all_stats","pg_read_all_settings","pg_stat_scan_tables",
-                   "pg_checkpoint","pg_create_subscription","pg_use_reserved_connections"}
+                   "pg_checkpoint","pg_create_subscription","pg_use_reserved_connections","pg_maintain"}
         # SET followed by INHERIT is also a reachable predefined capability.
         all_inherited=set().union(*(set(result[x]["inherited_roles"]) for x in reachable))
         result[oid]["reachable_sensitive_roles"]=sorted(x for x in all_inherited if role_by_id[x]["name"] in sensitive)
@@ -996,7 +1069,7 @@ def privilege_analysis(data):
     # Any privileged platform/custom role remains pending explicit review.
     return [dict(oid=k,**result[k]) for k in sorted(result)]
 
-TABLE_PRIVS=("select","insert","update","delete","truncate","references","trigger")
+TABLE_PRIVS=("select","insert","update","delete","truncate","references","trigger","maintain")
 COLUMN_PRIVS=("select","insert","update","references")
 def reconcile_target_rights(data,privileges):
     roles={r["oid"]:r for r in data["roles"]}
@@ -1057,6 +1130,7 @@ def reconcile_target_rights(data,privileges):
             owner=relations[key[0]]["schema_owner" if key[1]=="schema" else "owner"]
             return owner in rset or bool(options.get((*key,priv),set())&rset)
         if key[1]=="table":
+            if priv=="maintain" and MAINTAIN_ROLE_OID in rset: return True
             if priv=="select" and names.get("pg_read_all_data") in rset: return True
             if priv in ("insert","update","delete") and names.get("pg_write_all_data") in rset: return True
         if key[1]=="schema" and priv=="usage" and any(names.get(x) in rset for x in ("pg_read_all_data","pg_write_all_data")):
@@ -1070,6 +1144,13 @@ def reconcile_target_rights(data,privileges):
                 all(r[k+"_grant"]==has(oid,(t,"schema",0),k,True) for k in ("usage","create")) and
                 all(r[k]==has(oid,(t,"table",0),k) and r[k+"_grant"]==has(oid,(t,"table",0),k,True)
                     for k in TABLE_PRIVS),"privilege_incomplete")
+    # Ordinary/grant-option maintenance capability is prohibited even for
+    # direct or PUBLIC ACLs, not just membership of pg_maintain. SET role
+    # followed by inheritance is covered by all-principal reconciled rights.
+    prohibited_reachable=set().union(*(set(r["set_reachable_roles"]) for r in privileges
+                                      if r["role"] in PROHIBITED))
+    require(not any(r["role"] in prohibited_reachable and (r["maintain"] or r["maintain_grant"])
+                    for r in data["table_rights"]), "privilege_exposed")
     for r in data["column_rights"]:
         t,oid,number=r["relation"],r["role"],r["column"]
         require(all(r[k]==(has(oid,(t,"table",0),k) or has(oid,(t,"column",number),k))
@@ -1092,7 +1173,7 @@ def column_numbers(text,*,vector=False):
             "dependency_unresolved")
     return tuple(int(x) for x in text[1:-1].split(",")) if text!="{}" else ()
 
-# PostgreSQL 16 catalog baseline: pg_proc.dat, pg_proc.h and the standard
+# PostgreSQL 17 catalog baseline: pg_proc.dat, pg_proc.h and the standard
 # plpgsql extension installation script. Never collect arbitrary C symbols
 # or library paths: only the three narrow standard-symbol predicates.
 def exact_routine(r,*,name,language,language_oid,return_oid,args,strict,volatility,parallel,owner=None):
@@ -1169,7 +1250,7 @@ def verify_plpgsql_catalog(data):
         require(exact_routine(r,name=name,language="internal",language_oid=12,return_oid=ret,args=args,
                     strict=strict,volatility="i",parallel="s",owner=10)
                 and r.get("internal_source")==name and r.get("has_binary") is False,"rpc_mismatch")
-    # Exact PG16 declaration types (internal is pointer-sized on the
+    # Exact PG17 declaration types (internal is pointer-sized on the
     # reviewed 64-bit server baseline) and bytea, the binary I/O result.
     # Validate every projected layout/I/O field, not merely type names/OIDs.
     # The fixed type query suppresses defaults for non-target-column types;
@@ -1232,9 +1313,13 @@ def verify_catalog_relationships(data,catalog,relations,types,names):
     require(len(cols)==len(data["dependency_columns"])
             and all(r in endpoints and r in relations and c>0 and x["type"] in types
                     for (r,c),x in cols.items()),"dependency_unresolved")
-    target_cols={(names[c["relation"]],c["number"]):(c["type_oid"],c["identity"]) for c in data["columns"]}
-    require({k:(v["type"],v["identity"]) for k,v in cols.items() if k[0] in target_ids}==target_cols,
+    target_cols={(names[c["relation"]],c["number"]):(c["type_oid"],c["identity"],c["collation"]) for c in data["columns"]}
+    require({k:(v["type"],v["identity"],v["collation"]) for k,v in cols.items() if k[0] in target_ids}==target_cols,
             "dependency_unresolved")
+    # Only noncollatable and independently reviewed database-default
+    # collations are supported; explicit/custom collations remain HOLD.
+    require(all(x["collation"] in (0,100) and types[x["type"]]["collation"]==x["collation"]
+                for x in cols.values()),"collation_unresolved")
     ix={x["oid"]:x for x in data["index_catalog"]}
     require(set(ix)=={o for o,r in relations.items() if r["kind"] in ("i","I")},"dependency_unresolved")
     for oid,x in ix.items():
@@ -1270,6 +1355,10 @@ def verify_catalog_relationships(data,catalog,relations,types,names):
         require(len(key)==m["attributes"] and all(c==0 or (m["relation"],c) in cols for c in key)
                 and all(c>0 for c in key[m["keys"]:])
                 and (0 in key)==(x["raw_expression"] is not None),"dependency_unresolved")
+        coll=column_numbers(x["collations"],vector=True)
+        require(len(coll)==m["keys"] and all(c in (0,100) for c in coll)
+                and all(not col or coll[i]==cols[m["relation"],col]["collation"]
+                        for i,col in enumerate(key[:m["keys"]])),"collation_unresolved")
         # index.c: plain index directly depends on its simple key/include
         # columns (whole table if none); a constraint index instead has an
         # internal edge to its constraint. Expression/predicate dependencies
@@ -1333,7 +1422,7 @@ def verify_catalog_relationships(data,catalog,relations,types,names):
             else:
                 required_normal={(constr_class,oid,0,cls,idx,0,"n")}
                 required_normal.update((constr_class,oid,0,cls,referenced,k,"n") for k in refkeys)
-        # PostgreSQL 16 StoreRelCheck derives conkey from distinct Vars in
+        # PostgreSQL 17 StoreRelCheck derives conkey from distinct Vars in
         # the stored CHECK expression. CreateConstraintEntry registers the
         # automatic ownership and the expression's normal dependencies in
         # separate batches; normal dependencies on every declared positive
@@ -1454,12 +1543,12 @@ def verify_catalog_relationships(data,catalog,relations,types,names):
             expected.add((oid,rel,col,kind))
     actual={(x["oid"],names[x["relation"]],x["column"],x["dependency"]) for x in data["sequences"]}
     require(actual==expected and len(actual)==len(data["sequences"]),"dependency_unresolved")
-    for (rel,col),(_,identity) in target_cols.items():
+    for (rel,col),(_,identity,_) in target_cols.items():
         if identity in ("a","d"):
             require(sum(1 for _,r,c,k in expected if (r,c,k)==(rel,col,"i"))==1,"dependency_unresolved")
 
 def validate_shared_relationships(data,catalog,relations,routines,names,reachable):
-    # PostgreSQL 16 skips referenced pinned roles (OID < 12000), PUBLIC and
+    # PostgreSQL 17 skips referenced pinned roles (OID < 12000), PUBLIC and
     # ACL mentions of the owner. Index ownership follows its relation.
     cls=catalog["pg_class"]; proc=catalog["pg_proc"]; ns=catalog["pg_namespace"]
     role=catalog["pg_authid"]; policy=catalog["pg_policy"]; db=data["database"][0]["oid"]
@@ -1502,6 +1591,10 @@ def validate_shared_relationships(data,catalog,relations,routines,names,reachabl
 
 
 def dependency_analysis(data):
+    require(all(x["kind"] in ("n","a","i","e","x","P","S")
+                and min(x[k] for k in ("class","object","refclass","refobject"))>0
+                and min(x[k] for k in ("sub","refsub"))>=0
+                for x in data["dependencies"]),"dependency_unresolved")
     catalog={r["name"]:r["oid"] for r in data["catalog_ids"]}
     require(catalog==CATALOG_OIDS,
             "dependency_unresolved")
@@ -1590,6 +1683,7 @@ def dependency_analysis(data):
     reachable=closure(anchors|direct_incoming,graph)
     require({o for c,o in reachable if c==catalog["pg_extension"]}<={x["oid"] for x in data["extensions"]}
             and {o for c,o in reachable if c==catalog["pg_language"]}<=languages.keys(),"dependency_unresolved")
+    require({o for c,o in reachable if c==catalog["pg_collation"]}<={100},"collation_unresolved")
     rel_ids={o for c,o in reachable if c==catalog["pg_class"]}
     type_ids={o for c,o in reachable if c==catalog["pg_type"]}
     proc_ids={o for c,o in reachable if c==catalog["pg_proc"]}
@@ -1616,7 +1710,8 @@ def dependency_analysis(data):
                 for x in data["sequences"]),"dependency_unresolved")
     pub_ids={r["oid"] for r in data["publications"]}
     require(all(x["publication"] in pub_ids and x["oid"] in relation_meta for x in data["publication_relations"])
-            and all(x["publication"] in pub_ids for x in data["publication_schemas"]),
+            and all(x["publication"] in pub_ids and x["schema"] in {n["name"] for n in namespaces.values()}
+                    for x in data["publication_schemas"]),
             "dependency_unresolved")
     # OIDs outside known relation/type/routine sets are carried as raw pairs
     # for review, not claimed resolved. Dynamic SQL/PL bodies, extension hooks,
@@ -1649,11 +1744,198 @@ def dependency_analysis(data):
                            "custom_types_casts_and_extension_hooks","jobs_webhooks_external_effects",
                            "publication_and_subscription_effects","quiet_window_independent_attestation",
                            "seed_data_and_migration_integrity","nonrollbackable_sequence_advances",
-                           "additional_scope_and_initial_acl_shared_dependencies_require_review"]}
+                           "additional_scope_and_initial_acl_shared_dependencies_require_review",
+                            "managed_login_startup_hooks_and_server_binary_not_attested_by_catalogs",
+                            "pg17_locale_replication_and_nontransactional_effects_require_independent_review"]}
 
-def review_contract(data):
+LOCALE_FIELDS=("locale_provider","collate","ctype","locale","icu_rules","coll_version",
+    "default_collation_oid","default_collation_name","default_collation_namespace",
+    "default_collation_owner","default_collation_provider")
+
+
+def locale_digest(database):
+    return sha({k:database[k] for k in LOCALE_FIELDS})
+
+
+def review_startup_inventory(data, prov=None):
+    """Inspect only bounded nonsecret metadata, never trigger definitions.
+
+    This is a *postconnection* consistency check, not evidence of safe login.
+    The independent preconnect evidence gate must already have succeeded.
+    """
+    db=data["database"][0]
+    counts=data["graph_counts"][0]
+    events=data["event_triggers"]
+    roles={x["oid"] for x in data["roles"]}
+    require(counts["event_triggers"]==len(events) and counts["roles"]==len(data["roles"])
+            and db["owner"] in roles,"startup_unproven")
+    require(db["has_login_event"] is False and all(x["owner"] in roles and x["function"]>0
+            and x["enabled"] in ("O","D","R","A") and x["event"] in
+            ("login","ddl_command_start","ddl_command_end","sql_drop","table_rewrite")
+            and (x["event"]!="login" or (x["enabled"]=="D" and x["tags"] is None))
+            for x in events),"startup_unproven")
+    provider=db["locale_provider"]
+    require(provider in ("c","i","b") and bool(db["collate"]) and bool(db["ctype"])
+            and (db["locale"] is None if provider=="c" else bool(db["locale"]))
+            and (db["icu_rules"] is None or provider=="i")
+            and (db["coll_version"] is None or bool(db["coll_version"]))
+            and (db["default_collation_oid"],db["default_collation_name"],
+                 db["default_collation_namespace"],db["default_collation_owner"],
+                 db["default_collation_provider"])==(100,"default",11,10,"d"),
+            "collation_unresolved")
+    require(counts["subscriptions"]==len(data["subscriptions"])
+            and not any(x["enabled"] or x["failover"] for x in data["subscriptions"]),
+            "replication_unresolved")
+    if prov is not None:
+        require_profile(prov)
+        require(db["oid"]==prov["startup_receipt"]["database_oid"]
+                and locale_digest(db)==prov["reviewed_locale_sha256"]
+                and sha(data["preload"])==prov["reviewed_preload_sha256"],
+                "server_baseline_mismatch")
+
+
+# Only bounded structural catalogs; no user routine text or deparser.
+EVENT_EDGE_KEYS = ("dependencies","shared_dependencies","catalog_ids")
+EVENT_DECLARATION_KEYS = ("types","routine_catalog","namespaces","languages","extensions")
+EVENT_RECONCILIATION_KEYS = EVENT_DECLARATION_KEYS+EVENT_EDGE_KEYS
+
+
+def review_event_trigger_functions(data):
+    events=data["event_triggers"]
+    event_class=CATALOG_OIDS["pg_event_trigger"]
+    ids={x["oid"] for x in events}
+    require(all(x["object"] in ids for x in data["dependencies"]+data["shared_dependencies"]
+                if x["class"]==event_class)
+            and all(x["refobject"] in ids for x in data["dependencies"] if x["refclass"]==event_class)
+            and not any(x["refclass"]==event_class for x in data["shared_dependencies"]),
+            "startup_unproven")
+    counts=data["graph_counts"][0]
+    require(all(counts[k]==len(data[k]) for k in EVENT_EDGE_KEYS if k!="catalog_ids"),
+            "dependency_unresolved")
+    require({x["name"]:x["oid"] for x in data["catalog_ids"]}==CATALOG_OIDS,
+            "dependency_unresolved")
+    if not events:
+        return
+    require(all(counts[k]==len(data[k]) for k in EVENT_DECLARATION_KEYS),"startup_unproven")
+    roles={x["oid"] for x in data["roles"]}
+    routines={x["oid"]:x for x in data["routine_catalog"]}
+    namespaces={x["oid"]:x for x in data["namespaces"]}
+    languages={x["oid"]:x for x in data["languages"]}
+    types={x["oid"]:x for x in data["types"]}
+    extensions={x["oid"]:x for x in data["extensions"]}
+    require(namespaces.get(11,{}).get("name")=="pg_catalog"
+            and namespaces[11]["owner"]==10 and 10 in roles
+            and tuple(languages.get(12,{}).get(k) for k in
+                ("name","procedural","trusted","handler","inline","owner","validator"))
+                ==("internal",False,False,0,0,10,2246),"startup_unproven")
+    for oid,name,length,byval,inp,out,recv,send in (
+            (EVENT_TRIGGER_TYPE_OID,"event_trigger","4",True,3594,3595,0,0),
+            (2275,"cstring","-2",False,2292,2293,2500,2501)):
+        t=types.get(oid,{})
+        require(tuple(t.get(k) for k in ("schema","name","namespace","owner","kind","category",
+                "defined","length","byval","input","output","receive","send","base","element",
+                "relation","collation","typmodin","typmodout","raw_default","default"))
+                ==("pg_catalog",name,11,10,"p","P",True,length,byval,inp,out,recv,send,0,0,0,0,0,0,None,None),
+                "startup_unproven")
+        for rid,symbol,ret,arg,strict in (
+                (inp,name+"_in",oid,2275,oid==2275),(out,name+"_out",2275,oid,True),
+                (recv,name+"_recv",oid,2281,True),(send,name+"_send",17,oid,True)):
+            if not rid: continue
+            r=routines.get(rid,{})
+            require(exact_routine(r,name=symbol,language="internal",language_oid=12,
+                    return_oid=ret,args=str(arg),strict=strict,volatility="s" if rid in (2500,2501) else "i",parallel="s",owner=10)
+                    and r.get("internal_source")==symbol and r.get("has_binary") is False
+                    and r.get("standard_plpgsql_symbol") is None,"startup_unproven")
+    validator=routines.get(2246,{})
+    require(exact_routine(validator,name="fmgr_internal_validator",language="internal",language_oid=12,
+            return_oid=2278,args="26",strict=True,volatility="s",parallel="s",owner=10)
+            and validator.get("internal_source")=="fmgr_internal_validator"
+            and validator.get("has_binary") is False and validator.get("standard_plpgsql_symbol") is None,
+            "startup_unproven")
+    function_class=CATALOG_OIDS["pg_proc"]
+    require(len({x["oid"] for x in events})==len(events)
+            and len({x["name"] for x in events})==len(events),"startup_unproven")
+    def extension_edge(x):
+        e=extensions.get(x["refobject"],{})
+        return (x["sub"]==x["refsub"]==0 and x["refclass"]==CATALOG_OIDS["pg_extension"]
+                and x["kind"] in ("e","x") and x["refobject"]>=FIRST_UNPINNED_OID
+                and bool(e.get("name")) and bool(e.get("version")) and e.get("owner") in roles
+                and e.get("namespace") in namespaces
+                and namespaces[e["namespace"]]["name"]==e.get("schema"))
+    def scoped_edges(cl,obj,required):
+        edges=[x for x in data["dependencies"] if x["class"]==cl and x["object"]==obj]
+        require(len({tuple(sorted(x.items())) for x in edges})==len(edges)
+                and all(x in edges for x in required)
+                and all(x in required or extension_edge(x) for x in edges)
+                and sum(x["kind"]=="e" for x in edges)<=1,"startup_unproven")
+    def scoped_shared(cl,obj,owner,*,acl=False):
+        shared=[x for x in data["shared_dependencies"] if x["class"]==cl and x["object"]==obj]
+        expected={"database":data["database"][0]["oid"],"class":cl,"object":obj,
+                "sub":0,"refclass":CATALOG_OIDS["pg_authid"],"refobject":owner,"kind":"o"}
+        require([x for x in shared if x["kind"]=="o"]==([] if owner<FIRST_UNPINNED_OID else [expected])
+                and all(x==expected or (acl and x["kind"]=="a" and x["database"]==expected["database"]
+                    and x["sub"]==0 and x["refclass"]==expected["refclass"]
+                    and x["refobject"] in roles and x["refobject"]>=FIRST_UNPINNED_OID
+                    and x["refobject"]!=owner) for x in shared),"startup_unproven")
+    checked=set()
+    for event in events:
+        f=routines.get(event["function"],{})
+        require(event["oid"]>=FIRST_UNPINNED_OID and event["function"]>=FIRST_UNPINNED_OID
+                and f.get("oid")==event["function"] and f.get("owner") in roles
+                and f.get("kind")=="f" and f.get("return_oid")==EVENT_TRIGGER_TYPE_OID
+                and f.get("nargs")==f.get("defaults")==f.get("variadic")==0 and f.get("args")==""
+                and f.get("set_return") is False and f.get("has_arg_defaults") is False
+                and all(f.get(k) is None for k in ("all_args","modes","arg_names"))
+                and f.get("namespace") in namespaces
+                and namespaces[f["namespace"]]["name"]==f.get("schema")
+                and namespaces[f["namespace"]]["owner"] in roles
+                and f.get("language_oid") in languages
+                and languages[f["language_oid"]]["name"]==f.get("language")
+                and languages[f["language_oid"]]["owner"] in roles,"startup_unproven")
+        require(f["language"]=="plpgsql" and f["has_binary"] is False
+                and f["has_sql_body"] is False and f["support"]==0 and f["transforms"] is None
+                and f["volatility"] in ("i","s","v") and f["parallel"] in ("s","r","u")
+                and f["rows"]=="0",
+                "startup_unproven")
+        # Unsupported event-function languages and extra relationships HOLD;
+        # never infer that arbitrary handlers or expression deparsers are safe.
+        if f["oid"] not in checked:
+            lang=languages[f["language_oid"]]
+            require(lang["procedural"] is True and lang["trusted"] is True,"startup_unproven")
+            try:
+                verify_plpgsql_catalog({**data,"rpc":[{"language_oid":f["language_oid"]}]})
+            except Blocked:
+                raise Blocked("startup_unproven") from None
+            lang_class=CATALOG_OIDS["pg_language"]
+            handlers=(lang["handler"],lang["inline"],lang["validator"])
+            scoped_edges(lang_class,lang["oid"],[
+                {"class":lang_class,"object":lang["oid"],"sub":0,"refclass":function_class,
+                 "refobject":oid,"refsub":0,"kind":"n"} for oid in handlers])
+            scoped_shared(lang_class,lang["oid"],lang["owner"],acl=True)
+            for handler in handlers:
+                scoped_edges(function_class,handler,[])
+                scoped_shared(function_class,handler,routines[handler]["owner"],acl=True)
+            required=[]
+            for cl,obj in (("pg_namespace",f["namespace"]),("pg_language",f["language_oid"])):
+                # public namespace is not pinned despite its builtin OID.
+                if obj>=FIRST_UNPINNED_OID or (cl=="pg_namespace" and obj==2200):
+                    required.append({"class":function_class,"object":f["oid"],"sub":0,
+                        "refclass":CATALOG_OIDS[cl],"refobject":obj,"refsub":0,"kind":"n"})
+            scoped_edges(function_class,f["oid"],required)
+            scoped_shared(function_class,f["oid"],f["owner"],acl=True)
+            checked.add(f["oid"])
+        # Exactly one normal function edge, plus resolved unique extension edges.
+        expected={"class":event_class,"object":event["oid"],"sub":0,"refclass":function_class,
+                  "refobject":event["function"],"refsub":0,"kind":"n"}
+        scoped_edges(event_class,event["oid"],[expected])
+        scoped_shared(event_class,event["oid"],event["owner"])
+
+
+def review_contract(data, prov=None):
     require(set(data)==set(STRUCTURAL_QUERIES),"contract_mismatch")
-    require(len(data["server_version"])==1 and 160000<=data["server_version"][0]["version"]<170000,"unsupported_server")
+    require(data["server_version"]==[{"version":SERVER_VERSION}],"unsupported_server")
+    review_startup_inventory(data,prov)
+    review_event_trigger_functions(data)
     counts=data["graph_counts"][0]
     require(all(counts[k]==len(data[k]) for k in counts),"dependency_unresolved")
     rpc=data["rpc"][0]
@@ -1797,41 +2079,88 @@ def approve_definition(data,approved_digest,approved):
     # operator approval of all of these is mandatory; no automatic promotion.
     return approved_digest
 
-def collect_catalogs(conn,*,stage="structural",approved_digest=None,approved=False):
+def verify_definition_fingerprint(definition):
+    payload=definition.pop("fingerprint_input")
+    try:
+        parsed=json.loads(payload)
+        require(type(parsed) is list and len(parsed)==4 and type(parsed[1]) is int
+                and parsed==[definition["definition"],definition["owner"],
+                             ['search_path=""'],acl_array_items(definition["acl"])]
+                and hashlib.sha256(payload.encode("utf-8")).hexdigest()==definition["fingerprint"],
+                "rpc_mismatch")
+    except Blocked: raise
+    except Exception:
+        raise Blocked("rpc_mismatch") from None
+
+
+STARTUP_KEYS=("roles","database","graph_counts","event_triggers","preload","subscriptions")
+
+
+@freshness_context
+def collect_catalogs(conn,*,prov,stage="structural",approved_digest=None,approved=False):
     require(stage in ("structural","definition"),"approval_required")
+    require_profile(prov)
+    require(conn.info.server_version==SERVER_VERSION,"unsupported_server")
     data={}
     total=0
     for key in STRUCTURAL_QUERIES:
+        if key=="routines":
+            review_event_trigger_functions(data)
+        check_freshness()
         data[key]=query_metadata(conn,key)
+        check_freshness()
         total+=len(canon(data[key]))
         require(total<=MAX_EVIDENCE_BYTES-65536,"result_limit")
+        if key=="server_version":
+            require(data[key]==[{"version":SERVER_VERSION}],"unsupported_server")
+        if key=="subscriptions":
+            review_startup_inventory(data,prov)
         if key=="rpc":
             require(not any(data[key][0][k] for k in ("anon_execute","authenticated_execute","public_execute")),
                     "privilege_exposed")
     require(data["server_version"]==[{"version":conn.info.server_version}],"unsupported_server")
-    analysis=review_contract(data)
+    analysis=review_contract(data,prov)
     definition=None
     if stage=="definition":
         gate=DefinitionGate(approve_definition(data,approved_digest,approved),id(conn))
+        check_freshness()
         definition=query_metadata(conn,"rpc_definition",definition_gate=gate)[0]
+        check_freshness()
         require(definition["oid"]==data["rpc"][0]["oid"] and bool(HEX.fullmatch(definition["fingerprint"]))
                 and definition["owner"]==data["rpc"][0]["owner_oid"] and definition["config"]==data["rpc"][0]["config"]
                 and definition["acl"]==data["rpc"][0]["raw_acl"],"rpc_mismatch")
+        verify_definition_fingerprint(definition)
+    check_freshness()
     return {"catalogs":data,"analysis":analysis,"inventory_sha256":inventory_digest(data),
             "definition":definition}
 
-def verify_absence(conn,tag,identity,*,clock=time.monotonic,sleep=time.sleep):
+@freshness_context
+def verify_absence(conn,tag,identity,*,prov,clock=time.monotonic,sleep=time.sleep):
     # Every observation is fresh, read-only, with a dedicated 1s statement
     # timeout and 500ms lock timeout. Never accept tag-only absence.
     pid,stamp,_=validate_identity(identity,tag)
+    require_profile(prov)
     deadline=clock()+ABSENCE_SECONDS
     while clock()<deadline:
         primary=None
         cleanup=None
         try:
-            start_readonly(conn)
+            start_readonly(conn,verify=True)
             require(clock()<deadline,"deadline_exceeded")
+            # A fresh verifier uses the same independent reviewed startup
+            # baseline, but only bounded metadata and exact absence controls.
+            startup={}
+            for key in STARTUP_KEYS:
+                check_freshness()
+                startup[key]=query_metadata(conn,key,verify=True)
+            review_startup_inventory(startup,prov)
+            for key in EVENT_EDGE_KEYS+(EVENT_DECLARATION_KEYS if startup["event_triggers"] else ()):
+                check_freshness()
+                startup[key]=query_metadata(conn,key,verify=True)
+            review_event_trigger_functions(startup)
+            require_profile(prov)
             row=one(conn,ABSENT,2,(tag,pid,stamp))
+            check_tx_settings(conn,verify=True)
             require(clock()<deadline,"deadline_exceeded")
             require(len(row)==1 and type(row[0]) is int and row[0]>=0,"result_invalid")
         except BaseException as exc:
@@ -1845,7 +2174,9 @@ def verify_absence(conn,tag,identity,*,clock=time.monotonic,sleep=time.sleep):
             raise primary
         if cleanup is not None: raise cleanup
         require(clock()<=deadline,"deadline_exceeded")
-        if row[0]==0: return
+        if row[0]==0:
+            require_profile(prov)
+            return
         sleep(min(POLL_SECONDS,max(0,deadline-clock())))
     raise Blocked("backend_present")
 
@@ -1855,8 +2186,10 @@ def verify_absence(conn,tag,identity,*,clock=time.monotonic,sleep=time.sleep):
 # required; filesystem type is not an attestation of underlying storage.
 DIR_FLAGS=os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW|os.O_CLOEXEC
 LOCAL_FS=frozenset((0xEF53,0x58465342,0x9123683E,0x794C7630,0x01021994))
-RUN_ID=re.compile(r"hg-preflight97-[0-9a-f]{32}")
+RUN_ID=re.compile(r"hg-preflight128-[0-9a-f]{32}")
 EVIDENCE_NAMES=frozenset(("metadata.private.json","status.json"))
+STARTUP_EVIDENCE_NAMES=("login_event_evidence.json","quiet_window_evidence.json")
+MAX_STARTUP_EVIDENCE_BYTES=4096
 BASE_IMAGE="sha256:139b4d7d7a59d354cc889099e972f4b3e1652b71ee03209024e74c76660d8ac7"
 SQL_ARTIFACT_SHA="e9bb20ac49221123c344321bf2634936ac9135b93ed023b1e4b866ec717921f6"
 GIT_SHA=re.compile(r"[0-9a-f]{40}")
@@ -1965,20 +2298,39 @@ def private_write(fd,name,payload):
 
 def private_read(fd,name):
     try:
-        require(name in EVIDENCE_NAMES,"evidence_failed")
+        require(name in EVIDENCE_NAMES or name in STARTUP_EVIDENCE_NAMES,"evidence_failed")
+        limit=MAX_STARTUP_EVIDENCE_BYTES if name in STARTUP_EVIDENCE_NAMES else MAX_EVIDENCE_BYTES
         check_dir(fd,private=True)
         with owned_regular_fd(name,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK|os.O_CLOEXEC,dir_fd=fd) as filefd:
             st=os.fstat(filefd)
             require(stat.S_ISREG(st.st_mode) and st.st_uid==os.geteuid()
                     and stat.S_IMODE(st.st_mode)==0o600 and st.st_nlink==1
-                    and 0<st.st_size<=MAX_EVIDENCE_BYTES,"evidence_failed")
-            raw=read_bounded_fd(filefd,MAX_EVIDENCE_BYTES)
+                    and 0<st.st_size<=limit,"evidence_failed")
+            raw=read_bounded_fd(filefd,limit)
             after=os.fstat(filefd)
-            require(len(raw)==st.st_size and (st.st_size,st.st_mtime_ns,st.st_ctime_ns)==
-                    (after.st_size,after.st_mtime_ns,after.st_ctime_ns),"evidence_failed")
+            require(len(raw)==st.st_size and
+                    all(getattr(st,k)==getattr(after,k) for k in
+                        ("st_size","st_mtime_ns","st_ctime_ns","st_mode","st_uid","st_nlink","st_dev","st_ino")),
+                    "evidence_failed")
         return raw
     except Blocked: raise
     except BaseException as exc: raise Blocked(evidence_failure_code(exc)) from None
+
+def read_startup_evidence(fd):
+    # Canonical, bounded, protected records supplied by the independent
+    # reviewer, never produced from a live collector observation.
+    records={}
+    for name,kind in zip(STARTUP_EVIDENCE_NAMES,("login","quiet")):
+        raw=private_read(fd,name)
+        try:
+            record=json.loads(raw)
+            require(type(record) is dict and canon(record)==raw,"provenance_mismatch")
+        except Blocked: raise
+        except (ValueError,TypeError,OverflowError):
+            raise Blocked("provenance_mismatch") from None
+        records[kind]=record
+    return records
+
 
 def read_private_digest(fd,name="metadata.private.json"):
     return hashlib.sha256(private_read(fd,name)).hexdigest()
@@ -1994,16 +2346,162 @@ def source_digest():
                 (after.st_size,after.st_mtime_ns,after.st_ctime_ns),"provenance_mismatch")
         return hashlib.sha256(content).hexdigest()
 
-def provenance(commit,source_sha,image_digest,ca_sha,server_version,server_baseline_sha):
+def utc_now():
+    return datetime.now(timezone.utc)
+
+
+def utc_timestamp(value, code):
+    try:
+        require(type(value) is str,code)
+        t=datetime.fromisoformat(value)
+        require(t.utcoffset()==timedelta(0) and t.isoformat()==value,code)
+        return t
+    except (ValueError,TypeError,OverflowError):
+        raise Blocked(code) from None
+
+
+def startup_receipt_payload(commit,source_sha,image_digest,ca_sha,server_baseline_sha,locale_sha,preload_sha,*,
+                            database_oid,login_event_flag,login_evidence_sha,quiet_evidence_sha,
+                            observed_at,quiet_start,quiet_end):
+    # This canonical, nonsecret envelope binds independently reviewed
+    # records; it is not provider attestation and must never be fabricated
+    # from the collector's own postconnection observations.
+    return {"project":PROJECT,"direct_host":HOST,"database":"postgres","database_oid":database_oid,
+            "server_profile":SERVER_PROFILE,"server_version":SERVER_VERSION,
+            "provider_version":REPORTED_PROVIDER_VERSION,"reviewed_commit":commit,
+            "source_sha256":source_sha,"query_inventory_sha256":query_digest(),
+            "runtime_image":image_digest,"ca_sha256":ca_sha,"server_baseline_sha256":server_baseline_sha,
+            "locale_sha256":locale_sha,"preload_sha256":preload_sha,"has_login_event":login_event_flag,
+            "login_flag_evidence_sha256":login_evidence_sha,"quiet_window_evidence_sha256":quiet_evidence_sha,
+            "observed_at_utc":observed_at,"quiet_start_utc":quiet_start,"quiet_end_utc":quiet_end}
+
+
+# Transient clock state is intentionally excluded from durable provenance.
+# Linux monotonic time is shared across the parent and spawned workers.
+@dataclass(frozen=True)
+class Freshness:
+    receipt_sha: str
+    observed: datetime
+    start: datetime
+    end: datetime
+    wall_anchor: datetime
+    mono_anchor: float
+    deadline: float
+
+
+def check_freshness(*,minimum_remaining=0,now=None):
+    scope=_FRESHNESS.get()
+    if scope is None or scope[0] is None:
+        return  # Pure offline checks do not initiate a connection.
+    guard=scope[0]
+    now=utc_now() if now is None else now
+    mono=time.monotonic()
+    require(guard.observed<=now<guard.end and now>=guard.wall_anchor
+            and mono>=guard.mono_anchor and mono<guard.deadline
+            and guard.end-now>=timedelta(seconds=minimum_remaining)
+            and guard.deadline-mono>=minimum_remaining,"evidence_expired")
+
+
+def startup_evidence_record(receipt,kind):
+    require(kind in ("login","quiet"),"provenance_mismatch")
+    # Exact canonical schema, including timestamps. Hashes of these bytes
+    # must have been approved independently of this invocation.
+    record={k:v for k,v in receipt.items() if k not in
+            ("login_flag_evidence_sha256","quiet_window_evidence_sha256","has_login_event")}
+    record["kind"]="login_event_flag" if kind=="login" else "quiet_window"
+    if kind=="login": record["has_login_event"]=False
+    else: record["quiet_window_confirmed"]=True
+    return record
+
+
+def validate_startup_receipt(prov,*,minimum_remaining=0):
+    receipt=prov.get("startup_receipt")
+    digest=prov.get("startup_receipt_sha256")
+    require(type(receipt) is dict and type(digest) is str and bool(HEX.fullmatch(digest))
+            and all(type(k) is str and type(v) in (str,int,bool) for k,v in receipt.items()),
+            "provenance_mismatch")
+    expected=startup_receipt_payload(prov["reviewed_commit"],prov["source_sha256"],
+        prov["operator_reviewed_runtime_image"],prov["ca_sha256"],prov["operator_reviewed_server_baseline_sha256"],
+        prov["reviewed_locale_sha256"],prov["reviewed_preload_sha256"],
+        database_oid=receipt.get("database_oid"),login_event_flag=False,
+        login_evidence_sha=receipt.get("login_flag_evidence_sha256"),
+        quiet_evidence_sha=receipt.get("quiet_window_evidence_sha256"),
+        observed_at=receipt.get("observed_at_utc"),quiet_start=receipt.get("quiet_start_utc"),
+        quiet_end=receipt.get("quiet_end_utc"))
+    require(type(receipt.get("database_oid")) is int and 0<receipt["database_oid"]<=4294967295
+            and receipt.get("has_login_event") is False
+            and all(type(receipt.get(k)) is str and bool(HEX.fullmatch(receipt[k]))
+                    for k in ("login_flag_evidence_sha256","quiet_window_evidence_sha256"))
+            and receipt["login_flag_evidence_sha256"]!=receipt["quiet_window_evidence_sha256"]
+            and canon(receipt)==canon(expected) and sha(receipt)==digest,"provenance_mismatch")
+    observed=utc_timestamp(receipt["observed_at_utc"],"provenance_mismatch")
+    start=utc_timestamp(receipt["quiet_start_utc"],"provenance_mismatch")
+    end=utc_timestamp(receipt["quiet_end_utc"],"provenance_mismatch")
+    mono=time.monotonic()
+    now=utc_now()
+    require(start<=observed<=now<end and end-start<=timedelta(seconds=EVIDENCE_MAX_AGE_SECONDS)
+            and now-observed<timedelta(seconds=EVIDENCE_MAX_AGE_SECONDS)
+            and end-now>=timedelta(seconds=minimum_remaining),"evidence_expired")
+    records=prov.get("startup_evidence_records")
+    require(type(records) is dict and set(records)=={"login","quiet"},"provenance_mismatch")
+    for kind,field in (("login","login_flag_evidence_sha256"),("quiet","quiet_window_evidence_sha256")):
+        record=records[kind]
+        require(type(record) is dict and all(type(k) is str and type(v) in (str,int,bool) for k,v in record.items())
+                and canon(record)==canon(startup_evidence_record(receipt,kind))
+                and sha(record)==receipt[field],"provenance_mismatch")
+    scope=_FRESHNESS.get()
+    if scope is not None:
+        if scope[0] is None:
+            scope[0]=Freshness(digest,observed,start,end,now,mono,
+                mono+min((end-now).total_seconds(), EVIDENCE_MAX_AGE_SECONDS-(now-observed).total_seconds()))
+        require(scope[0].receipt_sha==digest,"provenance_mismatch")
+        check_freshness(minimum_remaining=minimum_remaining,now=now)
+    return start,observed,end
+
+
+def require_profile(prov,*,minimum_remaining=0):
+    require(type(prov) is dict and prov.get("server_profile")==SERVER_PROFILE
+            and type(prov.get("reviewed_server_version")) is int
+            and prov["reviewed_server_version"]==SERVER_VERSION
+            and prov.get("reported_provider_version")==REPORTED_PROVIDER_VERSION
+            and prov.get("query_inventory_sha256")==query_digest()
+            and prov.get("authorization_sql_sha256")==SQL_ARTIFACT_SHA
+            and prov.get("runtime_lock_sha256")==LOCK_SHA
+            and prov.get("pinned_base_image")==BASE_IMAGE
+            and prov.get("operator_confirmations_are_not_attestation") is True
+            and prov.get("source_sha256")==source_digest()
+            and type(prov.get("reviewed_commit")) is str and GIT_SHA.fullmatch(prov["reviewed_commit"])
+            and type(prov.get("ca_sha256")) is str and HEX.fullmatch(prov["ca_sha256"])
+            and type(prov.get("operator_reviewed_runtime_image")) is str
+            and re.fullmatch("sha256:[0-9a-f]{64}",prov["operator_reviewed_runtime_image"])
+            and prov.get("provider_version_mapping_reviewed") is True
+            and prov.get("startup_hooks_absence_reviewed") is True
+            and prov.get("replication_collation_baseline_reviewed") is True
+            and all(type(prov.get(k)) is str and HEX.fullmatch(prov[k]) for k in
+                    ("operator_reviewed_server_baseline_sha256","reviewed_locale_sha256",
+                     "reviewed_preload_sha256")),"provenance_mismatch")
+    validate_startup_receipt(prov,minimum_remaining=minimum_remaining)
+
+
+def provenance(commit,source_sha,image_digest,ca_sha,server_version,server_baseline_sha,*,
+               reported_provider_version,provider_mapping_reviewed,startup_hooks_reviewed,
+               replication_collation_reviewed,locale_sha,preload_sha,startup_receipt,startup_receipt_sha,startup_evidence_records):
     require(type(commit) is str and bool(GIT_SHA.fullmatch(commit))
             and type(source_sha) is str and bool(HEX.fullmatch(source_sha))
             and source_digest()==source_sha and type(image_digest) is str
             and bool(re.fullmatch("sha256:[0-9a-f]{64}",image_digest))
             and bool(HEX.fullmatch(ca_sha or ""))
-            and type(server_version) is int and 160000<=server_version<170000
+            and type(server_version) is int and server_version==SERVER_VERSION
             and type(server_baseline_sha) is str and bool(HEX.fullmatch(server_baseline_sha)),
             "provenance_mismatch")
-    return {"reviewed_commit":commit,"source_sha256":source_sha,"query_inventory_sha256":query_digest(),
+    result={"reviewed_commit":commit,"source_sha256":source_sha,"query_inventory_sha256":query_digest(),
+            "server_profile":SERVER_PROFILE,"reported_provider_version":reported_provider_version,
+            "provider_version_mapping_reviewed":provider_mapping_reviewed,
+            "startup_hooks_absence_reviewed":startup_hooks_reviewed,
+            "replication_collation_baseline_reviewed":replication_collation_reviewed,
+            "reviewed_locale_sha256":locale_sha,"reviewed_preload_sha256":preload_sha,
+            "startup_receipt":startup_receipt,"startup_receipt_sha256":startup_receipt_sha,
+            "startup_evidence_records":startup_evidence_records,
             "authorization_sql_sha256":SQL_ARTIFACT_SHA,"runtime_lock_sha256":LOCK_SHA,
             "pinned_base_image":BASE_IMAGE,"operator_reviewed_runtime_image":image_digest,
             "ca_sha256":ca_sha,"reviewed_server_version":server_version,
@@ -2012,9 +2510,12 @@ def provenance(commit,source_sha,image_digest,ca_sha,server_version,server_basel
             "operator_confirmations":["independently_reviewed_runtime_and_egress","quiet_window",
                                       "trusted_local_private_storage","independent_pg_catalog_and_server_hook_baseline"],
             "operator_confirmations_are_not_attestation":True}
+    require_profile(result)
+    return result
 
 def validate_prior(fd,run_id,approved_inventory,approved_metadata,approved_status,prov):
     try:
+        require_profile(prov)
         require(bool(HEX.fullmatch(approved_inventory or "")) and
                 bool(HEX.fullmatch(approved_metadata or "")) and bool(HEX.fullmatch(approved_status or "")),"approval_required")
         raw=private_read(fd,"metadata.private.json")
@@ -2045,11 +2546,12 @@ def validate_prior(fd,run_id,approved_inventory,approved_metadata,approved_statu
                 and status["cleanup_disposition"]=="EXACT_IDENTITY_ABSENT"
                 and status["live_authorization_test_approved"] is False
                 and status["requires_human_review"] is True,"inventory_drift")
-        for value in (meta["time_utc"],status["time_utc"]):
-            require(type(value) is str and datetime.fromisoformat(value).utcoffset()==timedelta(0),"inventory_drift")
-        require(datetime.fromisoformat(meta["time_utc"])<=datetime.fromisoformat(status["time_utc"]),"inventory_drift")
+        _,observed,end=validate_startup_receipt(prov)
+        meta_time=utc_timestamp(meta["time_utc"],"inventory_drift")
+        status_time=utc_timestamp(status["time_utc"],"inventory_drift")
+        require(observed<=meta_time<=status_time<=utc_now()<end,"inventory_drift")
         version=prov["reviewed_server_version"]
-        require(type(version) is int and 160000<=version<170000 and type(meta["server_version"]) is int and meta["server_version"]==version
+        require(type(version) is int and version==SERVER_VERSION and type(meta["server_version"]) is int and meta["server_version"]==version
                 and meta["catalogs"]["server_version"]==[{"version":version}]
                 and canon(meta["session"])==canon({"verified_endpoint":HOST,"server_version":version,
                     "tls_verified_by_libpq":True,"read_only_repeatable_read":True,
@@ -2078,7 +2580,8 @@ def validate_prior(fd,run_id,approved_inventory,approved_metadata,approved_statu
             rows=data[k]
             require(type(rows) is list and all(type(r) is dict and set(r)=={n for n,_ in q.fields} for r in rows),"inventory_drift")
             validated_rows([tuple(r[n] for n,_ in q.fields) for r in rows],q)
-        require(canon(review_contract(data))==canon(meta["analysis"]),"inventory_drift")
+        require(canon(review_contract(data,prov))==canon(meta["analysis"]),"inventory_drift")
+        require_profile(prov)
         return True
     except Blocked: raise
     except BaseException: raise Blocked("evidence_failed") from None
@@ -2185,6 +2688,7 @@ def report_template():
             "rollback_ack_idle":False,"closed":False,"absence_observed":False,
             "failure":None,"cleanup_failures":[],"value":None,"inventory_sha256":None}
 
+@freshness_context
 def session_work(phase,tag,password,ca,ca_sha,folderfd,identity,notify,stage,prov,
                  approved_digest=None,approved=False,*,connector=connect):
     # Only in-memory unit tests substitute connector.
@@ -2193,10 +2697,14 @@ def session_work(phase,tag,password,ca,ca_sha,folderfd,identity,notify,stage,pro
     version=None
     payload=None
     try:
+        require_profile(prov)
+        require(ca_sha==prov["ca_sha256"],"provenance_mismatch")
         active_tag=tag if phase=="collect" else tag+"-verify"
         if phase=="verify": validate_identity(identity,tag)
-        conn=connector(active_tag,password,ca,ca_sha)
+        require_profile(prov,minimum_remaining=VERIFY_RESERVE_SECONDS if phase=="verify" else COLLECT_RESERVE_SECONDS)
+        conn=connector(active_tag,password,ca,ca_sha,prov)
         report["connected"]=True
+        check_freshness()
         version=check_connection(conn,active_tag)
         require(version==prov.get("reviewed_server_version"),"unsupported_server")
         backend=read_identity(conn,active_tag)
@@ -2204,13 +2712,14 @@ def session_work(phase,tag,password,ca,ca_sha,folderfd,identity,notify,stage,pro
             require(distinct_backends(identity,backend,tag),"identity_invalid")
         report["trusted_identity"]=True
         notify(backend)
+        check_freshness()
         if phase=="collect":
             report["transaction_attempted"]=True
             start_readonly(conn)
-            payload=collect_catalogs(conn,stage=stage,approved_digest=approved_digest,approved=approved)
+            payload=collect_catalogs(conn,prov=prov,stage=stage,approved_digest=approved_digest,approved=approved)
         else:
             report["transaction_attempted"]=True
-            verify_absence(conn,tag,identity)
+            verify_absence(conn,tag,identity,prov=prov)
             report["rollback_ack_idle"]=True
             report["absence_observed"]=True
     except BaseException as exc:
@@ -2233,6 +2742,7 @@ def session_work(phase,tag,password,ca,ca_sha,folderfd,identity,notify,stage,pro
         try:
             require(report["transaction_attempted"] and report["rollback_ack_idle"] and report["closed"],
                     "cleanup_uncertain")
+            require_profile(prov)
             if phase=="collect":
                 report["inventory_sha256"]=payload["inventory_sha256"]
                 metadata={"status":"COLLECTED_NOT_APPROVED","project":PROJECT,"run_id":tag,
@@ -2243,6 +2753,7 @@ def session_work(phase,tag,password,ca,ca_sha,folderfd,identity,notify,stage,pro
                           "collector_rollback_ack_idle":True,"collector_closed":True},
                           **payload}
                 report["value"]=private_write(folderfd,"metadata.private.json",metadata)
+                check_freshness()
             else:
                 report["value"]="backend_absent"
         except BaseException as exc:
@@ -2251,17 +2762,24 @@ def session_work(phase,tag,password,ca,ca_sha,folderfd,identity,notify,stage,pro
             report["value"]=report["inventory_sha256"]=None
     return report
 
-def worker(ch,phase,tag,password,ca,ca_sha,identity,stage,prov,approved_digest,approved):
+@freshness_context
+def worker(ch,phase,tag,password,ca,ca_sha,identity,stage,prov,approved_digest,approved,freshness=None):
     fd=None
     report=report_template()
     try:
+        if freshness is not None:
+            require(type(freshness) is Freshness,"provenance_mismatch")
+            _FRESHNESS.get()[0]=freshness
         fd=receive_folder(ch,time.monotonic()+HANDSHAKE_SECONDS)
         check_dir(fd,private=True)
         require(receive(ch,time.monotonic()+HANDSHAKE_SECONDS)=={"kind":"start"},"worker_protocol")
+        require(type(freshness) is Freshness,"provenance_mismatch")
+        require_profile(prov)
         def notify(backend):
             deadline=time.monotonic()+HANDSHAKE_SECONDS
             send(ch,{"kind":"identity","value":backend},deadline)
             require(receive(ch,deadline)=={"kind":"continue"},"worker_protocol")
+            check_freshness()
         report=session_work(phase,tag,password,ca,ca_sha,fd,identity,notify,stage,prov,approved_digest,approved)
     except BaseException as exc:
         report["failure"]=code_of(exc)
@@ -2370,6 +2888,7 @@ def phase_template():
     return {"start_sent":False,"identity":None,"continued":False,"worker_reaped":False,
             "normal_exit":False,"supervisor_failure":None,"supervisor_cleanup_failures":[],"report":None}
 
+@freshness_context
 def supervise(phase,tag,password,ca,ca_sha,folderfd,identity,stage,prov,approved_digest=None,approved=False,*,entry=worker):
     result=phase_template()
     require(phase in ("collect","verify") and bool(RUN_ID.fullmatch(tag)),"worker_protocol")
@@ -2379,14 +2898,16 @@ def supervise(phase,tag,password,ca,ca_sha,folderfd,identity,stage,prov,approved
     launched=False
     try:
         require(not STOP_REQUESTED,"operator_interrupted")
+        require_profile(prov,minimum_remaining=COLLECT_RESERVE_SECONDS if phase=="collect" else VERIFY_RESERVE_SECONDS)
         ctx=multiprocessing.get_context("spawn")
         parent,child=socket.socketpair(socket.AF_UNIX,socket.SOCK_SEQPACKET)
         proc=ctx.Process(target=entry,args=(child,phase,tag,password,ca,ca_sha,
-                                          identity,stage,prov,approved_digest,approved))
+                                          identity,stage,prov,approved_digest,approved,*((_FRESHNESS.get()[0],) if entry is worker else ())))
         proc.start(); launched=True; child.close()
         require(not STOP_REQUESTED,"operator_interrupted")
         send_folder(parent,folderfd,deadline)
         require(not STOP_REQUESTED,"operator_interrupted")
+        require_profile(prov,minimum_remaining=COLLECT_RESERVE_SECONDS if phase=="collect" else VERIFY_RESERVE_SECONDS)
         send(parent,{"kind":"start"},deadline); result["start_sent"]=True
         msg=receive(parent,min(deadline,time.monotonic()+HANDSHAKE_SECONDS),interruptible=True)
         if msg.get("kind")=="identity":
@@ -2395,6 +2916,7 @@ def supervise(phase,tag,password,ca,ca_sha,folderfd,identity,stage,prov,approved
             if phase=="verify":
                 require(distinct_backends(identity,result["identity"],tag),"identity_invalid")
             require(not STOP_REQUESTED,"operator_interrupted")
+            check_freshness()
             send(parent,{"kind":"continue"},deadline); result["continued"]=True
             msg=receive(parent,deadline,interruptible=True)
         require(msg.get("kind")=="report" and set(msg)=={"kind","value"},"worker_protocol")
@@ -2402,6 +2924,7 @@ def supervise(phase,tag,password,ca,ca_sha,folderfd,identity,stage,prov,approved
         proc.join(min(STOP_GRACE,remaining(deadline)))
         require(not proc.is_alive() and proc.exitcode==0,"cleanup_uncertain")
         result["normal_exit"]=True
+        check_freshness()
     except BaseException as exc:
         result["supervisor_failure"]=("worker_timeout" if isinstance(exc,TimeoutError) else
             "worker_protocol" if isinstance(exc,(OSError,ValueError,TypeError,KeyError,AttributeError)) else code_of(exc))
@@ -2505,7 +3028,8 @@ def bounded_evidence(fd,operation,args=None,*,entry=evidence_worker):
 
 TRUST_FAILURES=frozenset(("unsafe_environment","runtime_mismatch","ca_invalid","connection_failed",
     "connection_mismatch","unsupported_server","settings_mismatch","identity_invalid",
-    "credentials_unavailable","state_mismatch","worker_protocol","provenance_mismatch"))
+    "credentials_unavailable","state_mismatch","worker_protocol","provenance_mismatch",
+    "startup_unproven","server_baseline_mismatch","collation_unresolved","replication_unresolved","evidence_expired"))
 # Only cleanly reaped, trusted, positively identified and continued workers
 # can trigger the independently approved verifier. Missing report after
 # watchdog timeout is eligible only if identity was retained and reap proved.
@@ -2529,6 +3053,7 @@ def clean_phase(phase):
             and r is not None and r["trusted_identity"] and r["transaction_attempted"]
             and r["rollback_ack_idle"] and r["closed"])
 
+@freshness_context
 def execute_collection(password,ca,ca_sha,folderfd,tag,stage,prov,approved_digest=None,approved=False,
                        *,supervisor=supervise,evidence=bounded_evidence,receipt_sink=None):
     collected=phase_template()
@@ -2537,12 +3062,14 @@ def execute_collection(password,ca,ca_sha,folderfd,tag,stage,prov,approved_diges
     absence=False; digest=None; inventory=None
     disposition="NOT_STARTED_OR_UNCERTAIN"
     try:
+        require_profile(prov,minimum_remaining=COLLECT_RESERVE_SECONDS)
         collected=supervisor("collect",tag,password,ca,ca_sha,folderfd,None,stage,prov,approved_digest,approved)
         f,c=phase_failures(collected); failures.extend(f); cleanup.extend(c)
         if STOP_REQUESTED: failures.append("operator_interrupted")
         # Independent connection explicitly contingent on validated original
         # target/identity and proved reap. No automatic retry on trust failure.
         if eligible_verifier(collected) and not STOP_REQUESTED:
+            require_profile(prov,minimum_remaining=VERIFY_RESERVE_SECONDS)
             verified=supervisor("verify",tag,password,ca,ca_sha,folderfd,collected["identity"],stage,prov)
             f,c=phase_failures(verified); failures.extend(f); cleanup.extend(c)
             distinct=verified["identity"] is not None and distinct_backends(collected["identity"],verified["identity"],tag)
@@ -2557,7 +3084,7 @@ def execute_collection(password,ca,ca_sha,folderfd,tag,stage,prov,approved_diges
             r=collected["report"]
             proven_no_connection=(collected["worker_reaped"] and collected["normal_exit"] and r is not None
                 and not r["connected"] and r["failure"] in
-                {"unsafe_environment","runtime_mismatch","ca_invalid","credentials_unavailable"})
+                {"unsafe_environment","runtime_mismatch","ca_invalid","credentials_unavailable","provenance_mismatch","evidence_expired"})
             disposition="PRECONNECT_REFUSAL_PROVEN" if proven_no_connection else "NO_RECONNECT_TRUST_OR_REAP_UNCERTAIN"
             if not proven_no_connection: cleanup.append("cleanup_uncertain")
         report=collected["report"] or report_template()
@@ -2566,6 +3093,7 @@ def execute_collection(password,ca,ca_sha,folderfd,tag,stage,prov,approved_diges
             if not failures: failures.append("evidence_failed")
         elif evidence(folderfd,"digest")!=digest:
             failures.append("evidence_failed")
+        require_profile(prov)
     except BaseException as exc:
         failures.append(code_of(exc)); cleanup.append("cleanup_uncertain")
         if isinstance(exc,PhaseFailure): cleanup.extend(exc.cleanup)
@@ -2584,7 +3112,10 @@ def execute_collection(password,ca,ca_sha,folderfd,tag,stage,prov,approved_diges
         try:
             out=evidence(folderfd,"status",summary)
             require(type(out) is str and bool(HEX.fullmatch(out)),"evidence_failed")
-            if not STOP_REQUESTED and ok and receipt_sink is not None: receipt_sink(out)
+            if ok:
+                require_profile(prov)
+                if not STOP_REQUESTED and receipt_sink is not None:
+                    receipt_sink(out)
         except BaseException as exc:
             # Preserve the original outcome even if final evidence cannot be
             # persisted. No exception text, paths, identifiers or metadata.
@@ -2622,6 +3153,7 @@ def preconnection_deadline(seconds):
             except BaseException: cleanup.append("cleanup_uncertain")
         if cleanup: raise_finalization(primary,cleanup)
 
+@freshness_context
 def main(argv=None):
     global STOP_REQUESTED
     class SafeParser(argparse.ArgumentParser):
@@ -2644,7 +3176,21 @@ def main(argv=None):
     p.add_argument("--reviewed-source-sha256",default="")
     p.add_argument("--reviewed-runtime-image",default="")
     p.add_argument("--reviewed-server-version",type=int,default=0)
+    p.add_argument("--reported-provider-version",default="")
+    p.add_argument("--confirmed-provider-version-mapping",action="store_true")
+    p.add_argument("--confirmed-no-login-event-or-startup-hooks",action="store_true")
+    p.add_argument("--confirmed-replication-collation-baseline",action="store_true")
+    p.add_argument("--reviewed-locale-sha256",default="")
+    p.add_argument("--reviewed-preload-sha256",default="")
     p.add_argument("--reviewed-server-baseline-sha256",default="")
+    p.add_argument("--reviewed-startup-database-oid",type=int,default=0)
+    p.add_argument("--reviewed-login-event-flag",choices=("false",),default="")
+    p.add_argument("--reviewed-login-event-evidence-sha256",default="")
+    p.add_argument("--reviewed-quiet-window-evidence-sha256",default="")
+    p.add_argument("--reviewed-baseline-observed-at-utc",default="")
+    p.add_argument("--reviewed-quiet-start-utc",default="")
+    p.add_argument("--reviewed-quiet-end-utc",default="")
+    p.add_argument("--reviewed-startup-receipt-sha256",default="")
     p.add_argument("--ca-file",default="")
     p.add_argument("--ca-sha256",default="")
     p.add_argument("--evidence-root",default="")
@@ -2671,7 +3217,9 @@ def main(argv=None):
     try:
         require(args.project_id==PROJECT and args.separate_readonly_approval
                 and args.confirmed_trusted_runtime_and_egress and args.confirmed_quiet_window
-                and args.confirmed_local_private_storage and args.confirmed_structural_server_catalog_safety,"approval_required")
+                and args.confirmed_local_private_storage and args.confirmed_structural_server_catalog_safety
+                and args.confirmed_provider_version_mapping and args.confirmed_no_login_event_or_startup_hooks
+                and args.confirmed_replication_collation_baseline,"approval_required")
         if args.stage=="definition":
             require(args.confirmed_definition_safety_and_privileged_access
                     and bool(RUN_ID.fullmatch(args.approved_structural_run))
@@ -2693,11 +3241,28 @@ def main(argv=None):
             check_environment(os.environ)
             check_runtime()
             ca=check_ca(args.ca_file,args.ca_sha256)
+            rootfd=bounded_open(args.evidence_root)
+            startup_records=read_startup_evidence(rootfd)
+            startup_receipt=startup_receipt_payload(args.reviewed_commit,args.reviewed_source_sha256,
+                args.reviewed_runtime_image,args.ca_sha256,args.reviewed_server_baseline_sha256,
+                args.reviewed_locale_sha256,args.reviewed_preload_sha256,
+                database_oid=args.reviewed_startup_database_oid,
+                login_event_flag=False if args.reviewed_login_event_flag=="false" else None,
+                login_evidence_sha=args.reviewed_login_event_evidence_sha256,
+                quiet_evidence_sha=args.reviewed_quiet_window_evidence_sha256,
+                observed_at=args.reviewed_baseline_observed_at_utc,
+                quiet_start=args.reviewed_quiet_start_utc,quiet_end=args.reviewed_quiet_end_utc)
             prov=provenance(args.reviewed_commit,args.reviewed_source_sha256,args.reviewed_runtime_image,args.ca_sha256,
-                            args.reviewed_server_version,args.reviewed_server_baseline_sha256)
+                            args.reviewed_server_version,args.reviewed_server_baseline_sha256,
+                            reported_provider_version=args.reported_provider_version,
+                            provider_mapping_reviewed=args.confirmed_provider_version_mapping,
+                            startup_hooks_reviewed=args.confirmed_no_login_event_or_startup_hooks,
+                            replication_collation_reviewed=args.confirmed_replication_collation_baseline,
+                            locale_sha=args.reviewed_locale_sha256,preload_sha=args.reviewed_preload_sha256,
+                            startup_receipt=startup_receipt,startup_receipt_sha=args.reviewed_startup_receipt_sha256,
+                            startup_evidence_records=startup_records)
         require(not STOP_REQUESTED,"operator_interrupted")
         require(sys.stdin.isatty() and sys.stderr.isatty(),"credentials_unavailable")
-        rootfd=bounded_open(args.evidence_root)
         if args.stage=="definition":
             fd=bounded_open(rootfd,args.approved_structural_run)
             prior_failure=None; prior_cleanup=[]
@@ -2715,16 +3280,19 @@ def main(argv=None):
                 "inventory_sha256":args.approved_inventory_sha256,"metadata_sha256":args.approved_metadata_sha256,
                 "status_sha256":args.approved_status_sha256,"operator_confirmed_prior_exit_and_safety":True}}
         require(not STOP_REQUESTED,"operator_interrupted")
-        run_id="hg-preflight97-"+uuid.uuid4().hex
+        require_profile(prov,minimum_remaining=COLLECT_RESERVE_SECONDS)
+        run_id="hg-preflight128-"+uuid.uuid4().hex
         folderfd=bounded_open(rootfd,run_id,create=True)
         # Fixed generated receipt only, no operator path or metadata.
         print("Private run receipt:",run_id,flush=True)
         require(not STOP_REQUESTED,"operator_interrupted")
+        require_profile(prov,minimum_remaining=COLLECT_RESERVE_SECONDS)
         with preconnection_deadline(120), warnings.catch_warnings():
             warnings.simplefilter("error",getpass.GetPassWarning)
             password=getpass.getpass("DEV database password (not logged): ")
         require(not STOP_REQUESTED,"operator_interrupted")
         require(bool(password),"credentials_unavailable")
+        require_profile(prov,minimum_remaining=COLLECT_RESERVE_SECONDS)
         ok=execute_collection(password,ca,args.ca_sha256,folderfd,run_id,args.stage,prov,
             args.approved_inventory_sha256 or None,args.confirmed_definition_safety_and_privileged_access,
             receipt_sink=receipt.append)
@@ -2751,10 +3319,12 @@ def main(argv=None):
               file=sys.stderr,flush=True)
         return 1
     try:
+        validate_startup_receipt(prov)
         print("Private status receipt SHA-256:",receipt[0],flush=True)
         require(not STOP_REQUESTED,"operator_interrupted")
         print("Metadata collected; HOLD for independent review.",flush=True)
         require(not STOP_REQUESTED,"operator_interrupted")
+        validate_startup_receipt(prov)
     except BaseException as exc:
         print("HOLD:","operator_interrupted" if STOP_REQUESTED else code_of(exc),
               file=sys.stderr,flush=True)
